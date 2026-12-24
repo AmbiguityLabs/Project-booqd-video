@@ -1,0 +1,130 @@
+export interface R2ObjectLike {
+  size: number;
+  body: ReadableStream<Uint8Array>;
+}
+
+export interface R2BucketLike {
+  head(key: string): Promise<{ size: number } | null>;
+  get(key: string, options?: { range?: { offset: number; length: number } }): Promise<R2ObjectLike | null>;
+  put(
+    key: string,
+    value: ReadableStream<Uint8Array> | Uint8Array | Blob | null,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<void>;
+}
+
+export interface Env {
+  SUPABASE_URL: string;
+  SERVICE_KEY: string;
+  VT_SECRET_KEY: string;
+  VT_WEBHOOK_SECRET: string;
+  SITE_URL: string;
+  PIAPI_KEY?: string;
+  BEATAPI_KEY: string;
+  VIDEOS: R2BucketLike;
+  // Optional config
+  API_BASE_URL?: string;
+  BEATAPI_BASE_URL?: string; // e.g. "https://api-asia.beatapi.io/v1" for Asia-optimized route
+  INPUT_SIGNING_SECRET?: string;
+  ALLOWED_VIDEO_HOSTS?: string;
+  REQUIRE_WEBHOOK_TIMESTAMP?: string;
+  USE_FAIL_ORDER_RPC?: string;
+}
+
+export type ProviderName = 'beatapi' | 'piapi';
+
+export interface SubrequestBudget {
+  readonly count: number;
+  hasBudget(needed?: number): boolean;
+  take(n?: number): void;
+}
+
+export interface RawJobInput {
+  model: string;
+  prompt?: unknown;
+  duration?: unknown;
+  seconds?: unknown; // backward-compatible alias for legacy POST /jobs callers
+  resolution?: unknown;
+  aspect_ratio?: unknown;
+  images?: unknown;
+  start_image_key?: unknown;
+  end_image_key?: unknown;
+  reference_images?: unknown;
+  reference_videos?: unknown;
+  reference_audios?: unknown;
+  reference_video_seconds?: unknown;
+  elements?: unknown;
+  generate_audio?: unknown;
+  sound?: unknown;
+  keep_original_sound?: unknown;
+  multi_shots?: unknown;
+  multi_prompt?: unknown;
+  draft?: unknown;
+  draft_task_id?: unknown;
+  task_type?: unknown;
+  seed?: unknown;
+  provider?: unknown; // optional explicit override e.g. "piapi" for kling-v4.5-preview 480p
+}
+
+export interface NormalizedJobSpec {
+  model: string;
+  family: string;
+  provider: ProviderName;
+  mode: string;
+  prompt: string | null;
+  seconds: number;
+  resolution: string;
+  aspectRatio: string | null;
+  generateAudio: boolean | null;
+  inputImageKeys: string[];
+  params: Record<string, unknown>; // validated model-specific payload fields (URLs/keys resolved at send time)
+  estimatedUsd: number;
+}
+
+export interface SendContext {
+  jobId: string;
+  createdAtMs: number;
+  signKey: (r2Key: string) => Promise<string>;
+}
+
+export interface BuiltProviderRequest {
+  provider: ProviderName;
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+export interface JobRow {
+  id: string;
+  user_id?: string;
+  model?: string | null;
+  provider?: ProviderName | null;
+  prompt?: string | null;
+  seconds: number;
+  resolution: string;
+  mode?: string | null;
+  aspect_ratio?: string | null;
+  start_image_key?: string | null;
+  end_image_key?: string | null;
+  generate_audio?: boolean | null;
+  params_json?: Record<string, unknown> | null;
+  provider_task_id?: string | null;
+  status?: string;
+  video_key?: string | null;
+  cost?: number;
+  review_reason?: string | null;
+  created_at?: string;
+}
+
+export interface ModelAdapter {
+  id: string;
+  family: string;
+  displayName: string;
+  providers: ProviderName[];
+  defaultProvider: ProviderName;
+  inputModes: string[];
+  requiresTopup: boolean;
+  pricingNote: string;
+  validate(input: RawJobInput): { ok: true; spec: NormalizedJobSpec } | { ok: false; error: string; message: string };
+  buildRequest(job: JobRow, ctx: SendContext, env: Env): Promise<BuiltProviderRequest>;
+}

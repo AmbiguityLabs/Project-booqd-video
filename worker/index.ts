@@ -1,0 +1,433 @@
+import {
+  IDEMPOTENCY_KEY_RE,
+  INPUT_KEY_RE,
+  STRICT_UUID_RE,
+  TERMINAL_FAIL_STATUSES,
+  getBeatApiBaseUrl,
+} from './core/config.ts';
+import { authenticatedUserId, createSubrequestBudget, db, patchJobs, rpc } from './core/db.ts';
+import { agoIso, corsHeaders, isAllowedVideoUrl, jsonResponse, parseSingleByteRange } from './core/http.ts';
+import {
+  buildSignedInputUrl,
+  handleServeInputFrame,
+  handleUploadInputFrame,
+  streamVideoToR2,
+} from './core/media.ts';
+import { handleTopup, handleVerifyTakaWebhook } from './core/payments.ts';
+import { getAdapter, listAdapters } from './core/registry.ts';
+import type { Env, JobRow, RawJobInput, SubrequestBudget } from './types.ts';
+
+async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestBudget | null = null): Promise<void> {
+  if (!retry && !(await rpc<boolean>(env, 'claim_job', { p_job: job.id }, budget))) return;
+
+  const modelId = job.model || 'kling-v4.5-preview';
+  const adapter = getAdapter(modelId);
+  if (!adapter) {
+    console.log('unsupported model in sendJob', job.id, modelId);
+    await rpc(env, 'fail_job', { p_job: job.id }, budget);
+    return;
+  }
+
+  const parsedCreatedMs = typeof job.created_at === 'string' ? Date.parse(job.created_at) : NaN;
+  const createdAtMs = Number.isFinite(parsedCreatedMs) ? parsedCreatedMs : Date.now();
+
+  const built = await adapter.buildRequest(
+    job,
+    {
+      jobId: job.id,
+      createdAtMs,
+      signKey: (r2Key) => buildSignedInputUrl(env, r2Key, createdAtMs),
+    },
+    env,
+  );
+
+  let res: Response;
+  try {
+    if (budget) budget.take(1);
+    res = await fetch(built.url, {
+      method: 'POST',
+      headers: built.headers,
+      body: JSON.stringify(built.body),
+    });
+  } catch (err) {
+    console.log('provider send network error', job.id, err instanceof Error ? err.message : String(err));
+    await patchJobs(
+      env,
+      `id=eq.${job.id}&review_reason=is.null`,
+      { review_reason: 'send_network_error' },
+      budget,
+    ).catch(() => {});
+    return;
+  }
+
+  const d = (await res.json().catch(() => null)) as {
+    data?: { id?: unknown; task_id?: unknown };
+    error?: { code?: unknown; message?: unknown };
+  } | null;
+
+  const isBeat = built.provider === 'beatapi';
+  const taskId = isBeat ? d?.data?.id : d?.data?.task_id;
+  // Definite unaccepted rejections ONLY (409/500/502/504 left in 'sending' to prevent free-video double spend)
+  const rejected = [400, 401, 402, 403, 404, 422, 429, ...(isBeat ? [410, 503] : [])];
+
+  if (res.ok && typeof taskId === 'string' && taskId.length > 0) {
+    await rpc(env, 'set_task', { p_job: job.id, p_task: taskId }, budget);
+  } else if (!retry && rejected.includes(res.status)) {
+    console.log('rejected', job.id, modelId, res.status, d?.error?.code, d?.error?.message);
+    await rpc(env, 'fail_job', { p_job: job.id }, budget);
+  } else {
+    console.log('ambiguous send result (manual review)', job.id, res.status, d?.error?.code);
+    await patchJobs(
+      env,
+      `id=eq.${job.id}&review_reason=is.null`,
+      { review_reason: 'send_unknown' },
+      budget,
+    ).catch(() => {});
+  }
+}
+
+async function handleListModels(env: Env): Promise<Response> {
+  const models = listAdapters().map((a) => ({
+    id: a.id,
+    family: a.family,
+    name: a.displayName,
+    providers: a.providers,
+    default_provider: a.defaultProvider,
+    input_modes: a.inputModes,
+    requires_topup: a.requiresTopup,
+    pricing_note: a.pricingNote,
+  }));
+  return jsonResponse(env, { data: models });
+}
+
+async function handleCreateJob(req: Request, env: Env): Promise<Response> {
+  const uid = await authenticatedUserId(req, env);
+  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+
+  if (!(await rpc<boolean>(env, 'hit_job_create', { p_user: uid }))) {
+    return jsonResponse(env, { error: 'rate_limited' }, 429);
+  }
+
+  const body = (await req.json().catch(() => null)) as (RawJobInput & { key?: unknown }) | null;
+  if (!body || typeof body !== 'object') return jsonResponse(env, { error: 'input' }, 400);
+
+  const key = body.key;
+  if (typeof key !== 'string' || !IDEMPOTENCY_KEY_RE.test(key)) {
+    return jsonResponse(env, { error: 'input', message: 'Invalid idempotency key' }, 400);
+  }
+
+  // Backward-compatible default model for legacy clients that omit "model"
+  const modelId = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'kling-v4.5-preview';
+  const adapter = getAdapter(modelId);
+  if (!adapter) {
+    return jsonResponse(env, { error: 'unsupported_model', message: `Model "${modelId}" is not enabled yet.` }, 400);
+  }
+
+  const validation = adapter.validate({ ...body, model: modelId });
+  if (!validation.ok) {
+    return jsonResponse(env, { error: validation.error, message: validation.message }, 400);
+  }
+  const spec = validation.spec;
+
+  // Verify every R2 input key belongs to this user and actually exists
+  for (const imgKey of spec.inputImageKeys) {
+    const m = imgKey.match(INPUT_KEY_RE);
+    if (!m || m[1].toLowerCase() !== uid.toLowerCase()) {
+      return jsonResponse(env, { error: 'invalid_image_key' }, 400);
+    }
+    if (!(await env.VIDEOS.head(imgKey))) {
+      return jsonResponse(env, { error: 'image_not_found' }, 400);
+    }
+  }
+
+  const startKey = spec.inputImageKeys[0] ?? null;
+  const endKey = spec.inputImageKeys[1] ?? null;
+
+  let id: string;
+  try {
+    id = await rpc<string>(env, 'create_job', {
+      p_user: uid,
+      p_key: key,
+      p_prompt: spec.prompt || '',
+      p_seconds: spec.seconds,
+      p_res: spec.resolution,
+      p_mode: spec.mode,
+      p_aspect_ratio: spec.aspectRatio || '16:9',
+      p_start_image_key: startKey,
+      p_end_image_key: endKey,
+      p_generate_audio: spec.generateAudio !== false,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const code = ['no_balance', 'key_reused'].find((c) => msg.includes(c));
+    if (!code) throw err;
+    return jsonResponse(env, { error: code }, 400);
+  }
+
+  const [createdRow] = await db<JobRow[]>(env, `jobs?id=eq.${id}&select=created_at`).catch(() => []);
+  await sendJob(env, {
+    id,
+    model: spec.model,
+    provider: spec.provider,
+    prompt: spec.prompt,
+    seconds: spec.seconds,
+    resolution: spec.resolution,
+    mode: spec.mode,
+    aspect_ratio: spec.aspectRatio,
+    start_image_key: startKey,
+    end_image_key: endKey,
+    generate_audio: spec.generateAudio,
+    params_json: spec.params,
+    created_at: createdRow?.created_at || new Date().toISOString(),
+  }).catch((err) => console.log('send', id, err instanceof Error ? err.message : String(err)));
+
+  return jsonResponse(env, {
+    id,
+    model: spec.model,
+    provider: spec.provider,
+    estimated_usd: spec.estimatedUsd,
+  });
+}
+
+async function handleReadJobOrVideo(req: Request, env: Env, kind: 'jobs' | 'videos', id: string): Promise<Response> {
+  if (!STRICT_UUID_RE.test(id)) return jsonResponse(env, { error: 'invalid_id' }, 400);
+  const uid = await authenticatedUserId(req, env);
+  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+
+  const [job] = await db<JobRow[]>(
+    env,
+    `jobs?id=eq.${id}&user_id=eq.${uid}&select=id,status,video_key,cost,review_reason`,
+  );
+  if (!job) return jsonResponse(env, { error: 'not_found' }, 404);
+
+  if (kind === 'jobs') {
+    const { review_reason, ...rest } = job;
+    return jsonResponse(env, { ...rest, review: Boolean(review_reason) });
+  }
+
+  if (job.status !== 'done' || typeof job.video_key !== 'string' || !job.video_key.startsWith(`${uid}/`)) {
+    return jsonResponse(env, { error: 'not_ready' }, 404);
+  }
+
+  const head = await env.VIDEOS.head(job.video_key);
+  if (!head) return jsonResponse(env, { error: 'not_ready' }, 404);
+
+  const baseHeaders = corsHeaders(env, {
+    'Content-Type': 'video/mp4',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Accept-Ranges': 'bytes',
+    'Content-Disposition': 'inline; filename="video.mp4"',
+  });
+
+  if (req.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: { ...baseHeaders, 'Content-Length': String(head.size) } });
+  }
+
+  const rangeSpec = parseSingleByteRange(req.headers.get('Range'), head.size);
+  if (rangeSpec?.invalid) {
+    return new Response(null, { status: 416, headers: { ...baseHeaders, 'Content-Range': `bytes */${head.size}` } });
+  }
+
+  if (rangeSpec) {
+    const slice = await env.VIDEOS.get(job.video_key, {
+      range: { offset: rangeSpec.offset, length: rangeSpec.length },
+    });
+    if (!slice) return jsonResponse(env, { error: 'not_ready' }, 404);
+    return new Response(slice.body, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        'Content-Length': String(rangeSpec.length),
+        'Content-Range': `bytes ${rangeSpec.start}-${rangeSpec.end}/${head.size}`,
+      },
+    });
+  }
+
+  const file = await env.VIDEOS.get(job.video_key);
+  if (!file) return jsonResponse(env, { error: 'not_ready' }, 404);
+  return new Response(file.body, { status: 200, headers: { ...baseHeaders, 'Content-Length': String(head.size) } });
+}
+
+async function flagStuck(env: Env, status: string, minutes: number, reason: string, budget: SubrequestBudget): Promise<void> {
+  try {
+    const rows = await patchJobs<{ id: string }[]>(
+      env,
+      `status=eq.${status}&status_at=lt.${agoIso(minutes)}&review_reason=is.null&select=id`,
+      { review_reason: reason },
+      budget,
+    );
+    if (rows?.length) console.log('REVIEW', reason, rows.map((j) => j.id).join(','));
+  } catch (err) {
+    console.log('flag failed', reason, err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): Promise<void> {
+  if (!budget.hasBudget(4) || !j.provider_task_id) return;
+  const isPi = j.provider === 'piapi' || (!j.provider && j.resolution === '480p');
+
+  budget.take(1);
+  const res = isPi
+    ? await fetch(`https://api.piapi.ai/api/v1/task/${encodeURIComponent(j.provider_task_id)}`, {
+        headers: { 'X-API-Key': env.PIAPI_KEY || '' },
+      })
+    : await fetch(`${getBeatApiBaseUrl(env)}/tasks/${encodeURIComponent(j.provider_task_id)}`, {
+        headers: { Authorization: `Bearer ${env.BEATAPI_KEY}` },
+      });
+
+  if (!res.ok) return;
+
+  const payload = (await res.json().catch(() => null)) as {
+    data?: {
+      status?: unknown;
+      output?: { url?: unknown; video?: unknown; media?: { url?: unknown }[] };
+    };
+  } | null;
+  const t = payload?.data;
+  const status = String(t?.status || '').toLowerCase();
+
+  if (TERMINAL_FAIL_STATUSES.has(status)) {
+    await rpc(env, 'fail_job', { p_job: j.id }, budget);
+    return;
+  }
+
+  const videoUrl = isPi
+    ? t?.output?.video
+    : t?.output?.url || t?.output?.media?.[0]?.url;
+
+  if (status !== (isPi ? 'completed' : 'succeeded') || typeof videoUrl !== 'string' || !videoUrl) return;
+  if (!isAllowedVideoUrl(videoUrl, env)) {
+    await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'invalid_provider_url' }, budget).catch(() => {});
+    return;
+  }
+
+  budget.take(1);
+  const videoRes = await fetch(videoUrl, { redirect: 'manual' });
+  if (videoRes.status >= 300 && videoRes.status < 400) {
+    await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'provider_redirect' }, budget).catch(() => {});
+    return;
+  }
+  if (!videoRes.ok) return;
+
+  const ct = (videoRes.headers.get('Content-Type') || '').toLowerCase();
+  if (!ct.startsWith('video/') && !ct.startsWith('application/octet-stream')) {
+    await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'invalid_media_type' }, budget).catch(() => {});
+    return;
+  }
+
+  const key = `${j.user_id}/${j.id}.mp4`;
+  try {
+    await streamVideoToR2(env, key, videoRes);
+  } catch {
+    await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'media_too_large' }, budget).catch(() => {});
+    return;
+  }
+
+  await rpc(env, 'finish_job', { p_job: j.id, p_video_key: key }, budget);
+}
+
+async function nextBatch(env: Env, filter: string, limit: number, budget: SubrequestBudget): Promise<JobRow[]> {
+  if (!budget.hasBudget(2)) return [];
+  const jobs = await db<JobRow[]>(
+    env,
+    `jobs?${filter}&order=last_checked_at.asc.nullsfirst&limit=${limit}` +
+      '&select=id,user_id,prompt,seconds,resolution,provider_task_id,mode,aspect_ratio,start_image_key,end_image_key,generate_audio,created_at',
+    {},
+    budget,
+  );
+  if (jobs?.length) {
+    await patchJobs(
+      env,
+      `id=in.(${jobs.map((j) => j.id).join(',')})&select=id`,
+      { last_checked_at: new Date().toISOString() },
+      budget,
+    );
+  }
+  return jobs || [];
+}
+
+async function poll(env: Env): Promise<void> {
+  const budget = createSubrequestBudget();
+  await flagStuck(env, 'sending', 15, 'send_unknown', budget);
+  await flagStuck(env, 'running', 60, 'timeout', budget);
+
+  try {
+    const running = await rpc<JobRow[]>(env, 'claim_running_batch', { p_limit: 4 }, budget);
+    for (const j of running || []) {
+      if (!budget.hasBudget(4)) break;
+      await checkRunningJob(env, j, budget).catch((err) =>
+        console.log('poll', j.id, err instanceof Error ? err.message : String(err)),
+      );
+    }
+  } catch (err) {
+    console.log('running batch failed', err instanceof Error ? err.message : String(err));
+  }
+
+  try {
+    // Protected by BeatAPI Idempotency-Key: job.id and deterministic frame URL expiry from job.created_at
+    const stuck = `status=eq.sending&resolution=eq.1080p&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}`;
+    for (const j of await nextBatch(env, stuck, 1, budget)) {
+      if (!budget.hasBudget(3)) break;
+      await sendJob(env, j, true, budget).catch((err) =>
+        console.log('resend', j.id, err instanceof Error ? err.message : String(err)),
+      );
+    }
+  } catch (err) {
+    console.log('stuck batch failed', err instanceof Error ? err.message : String(err));
+  }
+
+  try {
+    if (budget.hasBudget(4)) {
+      const queued = await db<JobRow[]>(
+        env,
+        `jobs?status=eq.queued&created_at=lt.${agoIso(2)}` +
+          '&select=id,prompt,seconds,resolution,mode,aspect_ratio,start_image_key,end_image_key,generate_audio,created_at' +
+          '&order=created_at&limit=1',
+        {},
+        budget,
+      );
+      for (const j of queued || []) {
+        if (!budget.hasBudget(4)) break;
+        await sendJob(env, j, false, budget).catch((err) =>
+          console.log('send', j.id, err instanceof Error ? err.message : String(err)),
+        );
+      }
+    }
+  } catch (err) {
+    console.log('queued batch failed', err instanceof Error ? err.message : String(err));
+  }
+}
+
+export default {
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    await poll(env);
+  },
+
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const { pathname } = new URL(req.url);
+    try {
+      if (req.method === 'OPTIONS') return jsonResponse(env, {});
+      if (req.method === 'GET' && pathname === '/models') return await handleListModels(env);
+      if (req.method === 'POST' && pathname === '/topup') return await handleTopup(req, env);
+      if (req.method === 'POST' && pathname === '/webhook/verifytaka') return await handleVerifyTakaWebhook(req, env);
+      if (req.method === 'POST' && pathname === '/uploads') return await handleUploadInputFrame(req, env);
+      if (req.method === 'POST' && pathname === '/jobs') return await handleCreateJob(req, env);
+
+      const inputMatch = pathname.match(/^\/inputs\/([0-9a-f-]{36})\/([0-9a-f-]{36}\.(?:jpg|png|webp))$/i);
+      if ((req.method === 'GET' || req.method === 'HEAD') && inputMatch) {
+        return await handleServeInputFrame(req, env, inputMatch[1], inputMatch[2]);
+      }
+
+      const jobMatch = pathname.match(/^\/(jobs|videos)\/([0-9a-f-]{36})$/i);
+      if ((req.method === 'GET' || req.method === 'HEAD') && jobMatch) {
+        return await handleReadJobOrVideo(req, env, jobMatch[1] as 'jobs' | 'videos', jobMatch[2]);
+      }
+
+      return jsonResponse(env, { error: 'not_found' }, 404);
+    } catch (err) {
+      console.log('unhandled worker error', err instanceof Error ? err.message : String(err));
+      return jsonResponse(env, { error: 'server' }, 500);
+    }
+  },
+};

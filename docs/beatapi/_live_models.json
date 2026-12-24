@@ -1,0 +1,3936 @@
+{
+  "data": {
+    "object": "list",
+    "data": [
+      {
+        "id": "minimax-h3",
+        "object": "generation_model",
+        "name": "MiniMax H3",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "minimax-h3"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "768p",
+              "enum": [
+                "480p",
+                "768p",
+                "1080p",
+                "2K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "480p, 768p and 1080p run 4-30 seconds and 2K up to 15; 16-30 second videos bill at twice the per-second rate; minimax-h3-fast is the same model on the priority lane at twice the minimax-h3 rate"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "minimax-h3",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "minimax-h3-fast",
+        "object": "generation_model",
+        "name": "MiniMax H3 Fast",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "minimax-h3-fast"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "768p",
+              "enum": [
+                "480p",
+                "768p",
+                "1080p",
+                "2K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "480p, 768p and 1080p run 4-30 seconds and 2K up to 15; 16-30 second videos bill at twice the per-second rate; minimax-h3-fast is the same model on the priority lane at twice the minimax-h3 rate"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "minimax-h3-fast",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "minimax-h3-normal",
+        "object": "generation_model",
+        "name": "MiniMax H3 Normal",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "21:9"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 5,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "minimax-h3-normal"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 4,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 1,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "768p",
+              "enum": [
+                "480p",
+                "768p",
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "Normal renders more slowly about a third below the minimax-h3 rate at 768p; only 480p, 768p and 1080p are available",
+            "reference mode accepts up to four images and one video; reference audio is not supported; generated videos include native audio"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "minimax-h3-normal",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "grok-imagine-video-1.5",
+        "object": "generation_model",
+        "name": "Grok Imagine Video 1.5",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "1:1",
+                "16:9",
+                "9:16",
+                "3:2",
+                "2:3",
+                "auto"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 8,
+              "maximum": 15,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 1,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "grok-imagine-video-1.5"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 7,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "480p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "grok-imagine-video-1.5",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2",
+        "object": "generation_model",
+        "name": "Seedance 2.0",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            },
+            "return_last_frame": {
+              "type": "boolean"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2-fast",
+        "object": "generation_model",
+        "name": "Seedance 2.0 Fast",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2-fast"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p"
+              ],
+              "type": "string"
+            },
+            "return_last_frame": {
+              "type": "boolean"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2-fast",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2-mini",
+        "object": "generation_model",
+        "name": "Seedance 2.0 Mini",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2-mini"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p"
+              ],
+              "type": "string"
+            },
+            "return_last_frame": {
+              "type": "boolean"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2-mini",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "veo-3.1",
+        "object": "generation_model",
+        "name": "Veo 3.1",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "auto"
+              ],
+              "type": "string"
+            },
+            "enable_translation": {
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "veo-3.1"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "quality": {
+              "enum": [
+                "quality",
+                "fast",
+                "lite"
+              ],
+              "type": "string"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            },
+            "watermark": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "veo-3.1",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.5",
+        "object": "generation_model",
+        "name": "Seedance 2.5",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "draft": {
+              "type": "boolean"
+            },
+            "draft_task_id": {
+              "format": "task-id",
+              "pattern": "^task_[0-9A-Za-z]{32}$",
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.5"
+              ],
+              "type": "string"
+            },
+            "output_format": {
+              "enum": [
+                "mp4",
+                "mov"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 30,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            },
+            "return_last_frame": {
+              "type": "boolean"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            },
+            "task_type": {
+              "enum": [
+                "auto",
+                "reference",
+                "edit",
+                "extend"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "prompt is required except with draft_task_id",
+            "draft makes a 480p draft; draft_task_id, the id of your own draft of the last 7 days, makes one 1080p or 4K final from it and takes only resolution, output_format and return_last_frame beside it",
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.5",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.5-flash",
+        "object": "generation_model",
+        "name": "Seedance 2.5 Flash",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.5-flash"
+              ],
+              "type": "string"
+            },
+            "output_format": {
+              "enum": [
+                "mp4",
+                "mov"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p"
+              ],
+              "type": "string"
+            },
+            "return_last_frame": {
+              "type": "boolean"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.5-flash",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.6",
+        "object": "generation_model",
+        "name": "Seedance 2.6",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.6"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 30,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            },
+            "task_type": {
+              "enum": [
+                "auto",
+                "reference",
+                "edit",
+                "extend"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.6",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.6-flash",
+        "object": "generation_model",
+        "name": "Seedance 2.6 Flash",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "adaptive",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.6-flash"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": -1,
+              "type": "integer"
+            },
+            "task_type": {
+              "enum": [
+                "auto",
+                "reference",
+                "edit",
+                "extend"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.6-flash",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2-beta",
+        "object": "generation_model",
+        "name": "Seedance 2.0 Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "seedance-2-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "seedance-2 is the official version of this model, with first and last frames, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2-fast-beta",
+        "object": "generation_model",
+        "name": "Seedance 2.0 Fast Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "seedance-2-fast-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 9,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "seedance-2-fast is the official version of this model, with first and last frames, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2-fast-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.5-beta",
+        "object": "generation_model",
+        "name": "Seedance 2.5 Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.5-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 30,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "seedance-2.5 is the official version of this model, with first and last frames, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.5-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.5-flash-beta",
+        "object": "generation_model",
+        "name": "Seedance 2.5 Flash Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.5-flash-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "seedance-2.5-flash is the official version of this model, with first and last frames, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.5-flash-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.6-beta",
+        "object": "generation_model",
+        "name": "Seedance 2.6 Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.6-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 30,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "seedance-2.6 is the official version of this model, with first and last frames, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.6-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "seedance-2.6-flash-beta",
+        "object": "generation_model",
+        "name": "Seedance 2.6 Flash Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "adaptive",
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "seedance-2.6-flash-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "seedance-2.6-flash is the official version of this model, with first and last frames, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference_audios need at least one reference image or reference video"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "seedance-2.6-flash-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "kling-v3",
+        "object": "generation_model",
+        "name": "Kling V3",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 3,
+              "type": "integer"
+            },
+            "elements": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "description": {
+                    "type": "string"
+                  },
+                  "element_input_audio_urls": {
+                    "items": {
+                      "format": "uri",
+                      "pattern": "^https://",
+                      "type": "string"
+                    },
+                    "maxItems": 1,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "element_input_urls": {
+                    "items": {
+                      "format": "uri",
+                      "pattern": "^https://",
+                      "type": "string"
+                    },
+                    "maxItems": 4,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "end_time": {
+                    "maximum": 30000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "name": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "start_time": {
+                    "maximum": 30000,
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "element_input_urls"
+                ],
+                "type": "object"
+              },
+              "maxItems": 3,
+              "type": "array"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "kling-v3"
+              ],
+              "type": "string"
+            },
+            "multi_prompt": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "duration": {
+                    "maximum": 12,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "prompt": {
+                    "maxLength": 500,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "prompt",
+                  "duration"
+                ],
+                "type": "object"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "multi_shots": {
+              "default": false,
+              "type": "boolean"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "resolution": {
+              "default": "pro",
+              "enum": [
+                "std",
+                "pro"
+              ],
+              "type": "string"
+            },
+            "sound": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "an element is 2-4 images of one subject in element_input_urls, the first its main view, or one .mp4 or .mov character video there; a single picture meant as the first frame goes in images, not elements",
+            "start_time and end_time are sent together and cut an element's video to 3000-8000 milliseconds",
+            "the prompt names an element as @ followed by its name; without elements the prompt must not contain @ mentions, and images are never named with @"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "kling-v3",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "kling-v4",
+        "object": "generation_model",
+        "name": "Kling V4",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "21:9"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 3,
+              "type": "integer"
+            },
+            "elements": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "description": {
+                    "maxLength": 100,
+                    "type": "string"
+                  },
+                  "element_input_audio_urls": {
+                    "items": {
+                      "format": "uri",
+                      "pattern": "^https://",
+                      "type": "string"
+                    },
+                    "maxItems": 1,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "element_input_urls": {
+                    "items": {
+                      "format": "uri",
+                      "pattern": "^https://",
+                      "type": "string"
+                    },
+                    "maxItems": 4,
+                    "minItems": 2,
+                    "type": "array"
+                  },
+                  "element_input_video_urls": {
+                    "items": {
+                      "format": "uri",
+                      "pattern": "^https://",
+                      "type": "string"
+                    },
+                    "maxItems": 1,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "name": {
+                    "maxLength": 20,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "tag": {
+                    "enum": [
+                      "character",
+                      "animal",
+                      "prop",
+                      "costume",
+                      "scene",
+                      "effect",
+                      "others"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              "maxItems": 7,
+              "type": "array"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "keep_original_sound": {
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "kling-v4"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "images are frames in time order: one is the first frame, two the first and last, more add middle frames between them; the prompt names them @first_frame, @keyframe_1, @keyframe_2 … and @last_frame",
+            "a video takes at most one image more than its seconds, and never more than 10",
+            "the prompt names reference_images as @image_1, @image_2 …, reference_videos as @video_1 …, reference_audios as @voice_1 … and elements as @ followed by their name; every @ in the prompt must name an input of the same request",
+            "reference videos run 2-30 seconds each and 30 seconds together; reference videos and video elements are at most 5 together, video elements at most 3; reference_images, reference_videos, reference_audios and elements are at most 15 together",
+            "an element is 2-4 images in element_input_urls, the first its main view, or one 3-8 second single-shot character video in element_input_video_urls; element_input_audio_urls gives a character element its voice",
+            "element names are 1-20 letters, digits, underscores or Chinese characters, unique ignoring case, and not image_N, video_N, voice_N, keyframe_N, object_N, audio_N, first_frame or last_frame",
+            "elements and aspect_ratio cannot be sent with images: the output takes the first frame's shape; without images aspect_ratio defaults to 16:9",
+            "keep_original_sound keeps the reference videos' own audio and needs reference_videos; otherwise the video comes with generated audio"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "kling-v4",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "kling-v4-flash",
+        "object": "generation_model",
+        "name": "Kling V4 Flash",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "21:9"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 20,
+              "minimum": 3,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 1,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "kling-v4-flash"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "one image is the first frame and the output takes its shape, so aspect_ratio is not sent with it; there is no last frame",
+            "a first frame cannot be sent with reference_images or reference_videos",
+            "reference videos run 2-20 seconds each and 20 seconds together; reference audio is not taken",
+            "the output is 720p and comes with generated audio"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "kling-v4-flash",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "kling-v4.5-preview",
+        "object": "generation_model",
+        "name": "Kling 4.5 Preview",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "21:9"
+              ],
+              "type": "string"
+            },
+            "draft": {
+              "type": "boolean"
+            },
+            "draft_task_id": {
+              "format": "task-id",
+              "pattern": "^task_[0-9A-Za-z]{32}$",
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 45,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "kling-v4.5-preview"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "resolution": {
+              "default": "1080p",
+              "enum": [
+                "480p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "prompt is required except with draft_task_id",
+            "images are frames: one is the first frame, two the first and last frame in that order; there are no reference inputs",
+            "the video is 1080p; draft makes a 480p draft instead, and draft_task_id, the id of your own finished draft of the last 7 days, makes one 1080p final from it and takes only resolution beside it",
+            "billed per output second at the resolution's rate, the same with or without generate_audio; a draft and its final are billed separately"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "kling-v4.5-preview",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "wan-3.0",
+        "object": "generation_model",
+        "name": "Wan 3.0",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 2,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "wan-3.0"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "wan-3.0",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "wan-3.0-prime",
+        "object": "generation_model",
+        "name": "Wan 3.0 Prime",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "wan-3.0-prime"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "wan-3.0-prime",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "happywan",
+        "object": "generation_model",
+        "name": "HappyWan",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "21:9",
+                "adaptive"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 45,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "happywan"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 20000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 50,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 2147483647,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "task_type": {
+              "enum": [
+                "auto",
+                "reference",
+                "edit",
+                "extend"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "images are frames: one is the first frame, two the first and last frame in that order",
+            "reference videos are public MP4 or MOV links of 2-45 seconds each; reference_audios need at least one reference image or reference video",
+            "reference videos run 45 seconds at most together; reference audio clips are WAV or MP3 of 2-45 seconds each, up to 15 MB each and 45 seconds together",
+            "aspect_ratio adaptive follows the reference video and needs reference_videos; without aspect_ratio the video takes the reference video's frame, with images the standard ratio nearest the first frame, otherwise 16:9",
+            "task_type edit changes a reference video and keeps its length and frame: omit duration (or send -1) and aspect_ratio (or send adaptive)",
+            "task_type extend continues a reference video at its frame, duration being the length of the new part: omit aspect_ratio or send adaptive",
+            "the prompt names inputs by kind and order: Image 1, Video 1, Audio 1 (or 图1, 视频1, 音频1)",
+            "billed per second at the resolution's rate, the same with or without references: the output seconds plus the reference videos' total seconds, each rounded up"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "happywan",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "happywan-prime",
+        "object": "generation_model",
+        "name": "HappyWan Prime",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "21:9",
+                "adaptive"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 45,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "happywan-prime"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 20000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 50,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 2147483647,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "task_type": {
+              "enum": [
+                "auto",
+                "reference",
+                "edit",
+                "extend"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "images are frames: one is the first frame, two the first and last frame in that order",
+            "reference videos are public MP4 or MOV links of 2-45 seconds each; reference_audios need at least one reference image or reference video",
+            "reference videos run 45 seconds at most together; reference audio clips are WAV or MP3 of 2-45 seconds each, up to 15 MB each and 45 seconds together",
+            "aspect_ratio adaptive follows the reference video and needs reference_videos; without aspect_ratio the video takes the reference video's frame, with images the standard ratio nearest the first frame, otherwise 16:9",
+            "task_type edit changes a reference video and keeps its length and frame: omit duration (or send -1) and aspect_ratio (or send adaptive)",
+            "task_type extend continues a reference video at its frame, duration being the length of the new part: omit aspect_ratio or send adaptive",
+            "the prompt names inputs by kind and order: Image 1, Video 1, Audio 1 (or 图1, 视频1, 音频1)",
+            "billed per second: the output seconds at the resolution's rate, the same with or without references, plus the reference videos' total seconds at the resolution's lower reference-video rate, each rounded up"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "happywan-prime",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "happywan-beta",
+        "object": "generation_model",
+        "name": "HappyWan Beta",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "21:9"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 45,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "happywan-beta"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 20000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 50,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "happywan is the official version of this model, with first and last frames, edit and extend, silent video and per-second pricing; this one is a fixed price per video by resolution, whatever its duration",
+            "text or references only: there are no first or last frames, and no edit or extend",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference videos are public MP4 or MOV links of 2-45 seconds each and 45 seconds together; reference audio clips run 2-45 seconds each and 45 seconds together; reference_audios need at least one reference image or reference video",
+            "not every line behind this model takes reference videos or every ratio: a request goes to a line that takes what it sends",
+            "at 480p a request with reference_videos runs 5-45 seconds and takes no 21:9; 720p and 1080p have no such limit",
+            "rendering is slower than happywan: a video usually takes 5-30 minutes"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "happywan-beta",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "minimax-h3-max",
+        "object": "generation_model",
+        "name": "MiniMax H3 Max",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 5,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "minimax-h3-max"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "resolution": {
+              "default": "768p",
+              "enum": [
+                "480p",
+                "768p",
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object"
+        },
+        "output_type": "video",
+        "price_key": "minimax-h3-max",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "minimax-h3-max-turbo",
+        "object": "generation_model",
+        "name": "MiniMax H3 Max Turbo",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 5,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "minimax-h3-max-turbo"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "resolution": {
+              "default": "768p",
+              "enum": [
+                "480p",
+                "768p",
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object"
+        },
+        "output_type": "video",
+        "price_key": "minimax-h3-max-turbo",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "gemini-omni-1.1-flash",
+        "object": "generation_model",
+        "name": "Gemini Omni 1.1 Flash",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 10,
+              "minimum": 3,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "gemini-omni-1.1-flash"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "images are frames: one is the first frame, two the first and last frame in that order",
+            "reference_videos need at least one image in reference_images",
+            "there is no audio switch; reference audio is not supported"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "gemini-omni-1.1-flash",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "gemini-omni-1.2-flash",
+        "object": "generation_model",
+        "name": "Gemini Omni 1.2 Flash",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 15,
+              "minimum": 3,
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "gemini-omni-1.2-flash"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 3,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p",
+                "1080p",
+                "4K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "images are frames: one is the first frame, two the first and last frame in that order",
+            "reference_videos need at least one image in reference_images",
+            "there is no audio switch; reference audio is not supported"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "gemini-omni-1.2-flash",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "magi-2",
+        "object": "generation_model",
+        "name": "Magi 2",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "image",
+          "frames",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "21:9"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "magi-2"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "1080p",
+              "enum": [
+                "1080p"
+              ],
+              "type": "string"
+            },
+            "seed": {
+              "maximum": 2147483647,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "images are frames: one is the first frame, two the first and last frame in that order",
+            "with images the video takes the first frame's shape, so aspect_ratio is not accepted with them; without images aspect_ratio defaults to 16:9",
+            "reference videos and reference audio clips run 2-30 seconds each and 30 seconds together per kind",
+            "billed per output second at one rate in every mode, with or without generate_audio",
+            "this is the official version; magi-2-beta is the same model at a fixed price per video, with text or references only and always with audio"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "magi-2",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "pixverse-v7",
+        "object": "generation_model",
+        "name": "PixVerse V7",
+        "media_type": "video",
+        "input_modes": [
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "16:9",
+                "9:16",
+                "1:1",
+                "4:3",
+                "3:4",
+                "3:2",
+                "2:3"
+              ],
+              "type": "string"
+            },
+            "duration": {
+              "default": 5,
+              "maximum": 60,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "model": {
+              "enum": [
+                "pixverse-v7"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 30,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "480p",
+                "720p",
+                "1080p",
+                "2K"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "references only: send at least one of reference_images or reference_videos, with reference_audios beside them if wanted; there is no text-only video and no first or last frame",
+            "the video always has audio; generate_audio false is not accepted",
+            "reference videos are public MP4 or MOV links whose length can be read, 3-30 seconds each, and run no longer together than the requested duration or 30 seconds",
+            "billed per second at the resolution's rate: the output seconds plus the reference videos' total seconds rounded up; reference images and audio add nothing"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "pixverse-v7",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      },
+      {
+        "id": "muse-video-2",
+        "object": "generation_model",
+        "name": "Muse Video 2",
+        "media_type": "video",
+        "input_modes": [
+          "text",
+          "reference"
+        ],
+        "contract_version": 1,
+        "availability": "available",
+        "availability_checked_at": 1798127157,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "aspect_ratio": {
+              "default": "16:9",
+              "enum": [
+                "21:9",
+                "16:9",
+                "4:3",
+                "1:1",
+                "3:4",
+                "9:16"
+              ],
+              "type": "string"
+            },
+            "audio_prompt": {
+              "maxLength": 2000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "duration": {
+              "default": 10,
+              "maximum": 30,
+              "minimum": 4,
+              "type": "integer"
+            },
+            "generate_audio": {
+              "default": true,
+              "type": "boolean"
+            },
+            "keyframes": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "prompt": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "timestamp": {
+                    "maximum": 30,
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "timestamp",
+                  "prompt"
+                ],
+                "type": "object"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            "model": {
+              "enum": [
+                "muse-video-2"
+              ],
+              "type": "string"
+            },
+            "prompt": {
+              "maxLength": 5000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "reference_audios": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_images": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            "reference_videos": {
+              "items": {
+                "format": "uri",
+                "pattern": "^https://",
+                "type": "string"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "type": "array"
+            },
+            "resolution": {
+              "default": "720p",
+              "enum": [
+                "720p"
+              ],
+              "type": "string"
+            },
+            "scenes": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "duration": {
+                    "maximum": 30,
+                    "minimum": 4,
+                    "type": "integer"
+                  },
+                  "prompt": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "prompt",
+                  "duration"
+                ],
+                "type": "object"
+              },
+              "maxItems": 10,
+              "minItems": 1,
+              "type": "array"
+            },
+            "task_type": {
+              "enum": [
+                "auto",
+                "reference",
+                "edit",
+                "extend"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "model",
+            "prompt"
+          ],
+          "type": "object",
+          "x-beatapi-rules": [
+            "images cannot be combined with reference inputs",
+            "text or multimodal references: up to 20 reference_images, 5 reference_videos and 5 reference_audios, at most 20 references together; no first or last frames",
+            "the video is 720p at 21:9, 16:9, 4:3, 1:1, 3:4 or 9:16; single clips run 4-30 seconds, or up to 10 scenes totaling 300 seconds stitched automatically",
+            "generate_audio defaults to true and may be set to false for a silent video; audio_prompt guides sound/dialogue and cannot be combined with generate_audio false",
+            "task_type edit or extend operates on reference_videos; keyframes specify timestamped storyboards (not with scenes or extend); scenes work in generate mode only",
+            "billed per second of the duration asked for (or the sum of scene durations); where a line can read the delivered clip's length and it is shorter, only its seconds are charged"
+          ]
+        },
+        "output_type": "video",
+        "price_key": "muse-video-2",
+        "validation_state": "contract_tested",
+        "validated_at": 1789344000,
+        "requires_topup": true
+      }
+    ]
+  }
+}

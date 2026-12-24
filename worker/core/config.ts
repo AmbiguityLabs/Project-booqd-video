@@ -1,0 +1,65 @@
+import type { Env } from '../types.ts';
+
+export const MAX_TOPUP_BDT = 50_000;
+export const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
+export const MAX_BUFFERED_VIDEO_BYTES = 15 * 1024 * 1024;
+export const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024;
+export const INPUT_URL_TTL_SEC = 24 * 3600;
+export const MAX_WEBHOOK_AGE_SEC = 300;
+export const MAX_POLL_SUBREQUESTS = 38;
+
+export const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const INPUT_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp)$/i;
+export const INPUT_KEY_RE =
+  /^inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp))$/i;
+export const BEARER_RE = /^Bearer\s+[A-Za-z0-9._-]+$/;
+export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
+export const BEATAPI_TASK_ID_RE = /^task_[0-9A-Za-z]{32}$/;
+
+export const ALLOWED_MFS = new Set(['BKASH', 'NAGAD', 'ROCKET']);
+
+export const TERMINAL_FAIL_STATUSES = new Set([
+  'failed',
+  'cancelled',
+  'canceled',
+  'error',
+  'expired',
+  'timeout',
+  'moderated',
+  'nsfw',
+]);
+
+export const DEFAULT_VIDEO_HOST_SUFFIXES = [
+  '.piapi.ai',
+  '.beatapi.io',
+  '.klingai.com',
+  '.cloudfront.net',
+  '.amazonaws.com',
+  '.r2.cloudflarestorage.com',
+  '.storage.googleapis.com',
+];
+
+export function getApiBaseUrl(env: Env): string {
+  const candidate = env.API_BASE_URL?.trim() || 'https://video.boooqd.com';
+  const parsed = new URL(candidate);
+  if (parsed.protocol !== 'https:') throw new Error('API_BASE_URL must be HTTPS');
+  return parsed.origin;
+}
+
+/**
+ * Supports BeatAPI global endpoint (https://api.beatapi.io/v1) and
+ * Asia-optimized route (https://api-asia.beatapi.io/v1) via env.BEATAPI_BASE_URL.
+ */
+export function getBeatApiBaseUrl(env: Env): string {
+  const raw = env.BEATAPI_BASE_URL?.trim() || 'https://api.beatapi.io/v1';
+  const parsed = new URL(raw);
+  if (parsed.protocol !== 'https:') throw new Error('BEATAPI_BASE_URL must be HTTPS');
+  if (parsed.hostname !== 'api.beatapi.io' && parsed.hostname !== 'api-asia.beatapi.io') {
+    throw new Error('BEATAPI_BASE_URL must point to api.beatapi.io or api-asia.beatapi.io');
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
+export function getInputSigningSecret(env: Env): string {
+  return env.INPUT_SIGNING_SECRET || env.VT_WEBHOOK_SECRET || '';
+}

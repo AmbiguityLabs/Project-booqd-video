@@ -1,0 +1,6 @@
+{
+  "name": "SupaBench",
+  "description": "An interactive workbench for testing Supabase authentication flows, inspecting JWT sessions, and exploring PostgREST, RPC, Storage, and Edge Function APIs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
