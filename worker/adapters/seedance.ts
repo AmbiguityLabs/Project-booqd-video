@@ -3,8 +3,10 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
+  readNegativePrompt,
   readPrompt,
   readSeconds,
+  resolveRefField,
   resolveRefs,
   roundUsd,
   validateSeed,
@@ -417,6 +419,16 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
     inputModes,
     requiresTopup: true,
     pricingNote: cfg.pricingNote,
+    capabilities: {
+      negative_prompt: !cfg.fixedPerVideo,
+      r2_references: true,
+      seed: cfg.allowSeed,
+      return_last_frame: cfg.allowReturnLastFrame,
+      ...(cfg.allowOutputFormat ? { output_formats: ['mp4', 'mov'] } : { output_formats: ['mp4'] }),
+      draft_final: cfg.allowDraft,
+      edit: cfg.allowTaskType,
+      extend: cfg.allowTaskType,
+    },
 
     validate(input: RawJobInput) {
       const extra = input as unknown as Record<string, unknown>;
@@ -512,29 +524,42 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
       }
 
       const params: Record<string, unknown> = {};
+      const allR2Keys: string[] = [...imgCheck.r2Keys];
+      const negCheck = readNegativePrompt(input, 2000);
+      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+      if (negCheck.value) {
+        if (cfg.fixedPerVideo) {
+          return { ok: false, error: 'input', message: `${cfg.id} does not support negative_prompt` };
+        }
+        params.negative_prompt = negCheck.value;
+      }
+
       let refImgCount = 0;
       let refVidCount = 0;
       let refAudCount = 0;
 
       if (input.reference_images !== undefined) {
-        const c = validateUrlArray(input.reference_images, 'reference_images', 1, cfg.maxRefImages);
+        const c = validateUrlArray(input.reference_images, 'reference_images', 1, cfg.maxRefImages, 'image');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_images = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refImgCount = c.urls.length;
       }
       if (input.reference_videos !== undefined) {
         if (cfg.maxRefVideos === 0) {
           return { ok: false, error: 'input', message: `${cfg.id} does not accept reference_videos` };
         }
-        const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, cfg.maxRefVideos);
+        const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, cfg.maxRefVideos, 'video');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_videos = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refVidCount = c.urls.length;
       }
       if (input.reference_audios !== undefined) {
-        const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, cfg.maxRefAudios);
+        const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, cfg.maxRefAudios, 'audio');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_audios = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refAudCount = c.urls.length;
       }
 
@@ -622,7 +647,7 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
           resolution: res,
           aspectRatio: ar,
           generateAudio,
-          inputImageKeys: imgCheck.r2Keys,
+          inputImageKeys: Array.from(new Set(allR2Keys)),
           params,
           estimatedUsd: roundUsd(estimatedUsd),
         },
@@ -656,9 +681,13 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
 
       const imageRefs = Array.isArray(p.image_refs) ? (p.image_refs as string[]) : [];
       if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
-      if (p.reference_images) body.reference_images = p.reference_images;
-      if (p.reference_videos) body.reference_videos = p.reference_videos;
-      if (p.reference_audios) body.reference_audios = p.reference_audios;
+      const refImages = await resolveRefField(p.reference_images, ctx);
+      const refVideos = await resolveRefField(p.reference_videos, ctx);
+      const refAudios = await resolveRefField(p.reference_audios, ctx);
+      if (refImages) body.reference_images = refImages;
+      if (refVideos) body.reference_videos = refVideos;
+      if (refAudios) body.reference_audios = refAudios;
+      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
       if (p.seed !== undefined) body.seed = p.seed;
       if (p.output_format) body.output_format = p.output_format;
       if (typeof p.return_last_frame === 'boolean') body.return_last_frame = p.return_last_frame;

@@ -46,6 +46,7 @@ export interface SubrequestBudget {
 export interface RawJobInput {
   model: string;
   prompt?: unknown;
+  negative_prompt?: unknown;
   duration?: unknown;
   seconds?: unknown; // backward-compatible alias for legacy POST /jobs callers
   resolution?: unknown;
@@ -63,10 +64,24 @@ export interface RawJobInput {
   keep_original_sound?: unknown;
   multi_shots?: unknown;
   multi_prompt?: unknown;
+  camera_control?: unknown;
+  character_orientation?: unknown;
+  background_source?: unknown;
   draft?: unknown;
   draft_task_id?: unknown;
   task_type?: unknown;
   seed?: unknown;
+  quality?: unknown;
+  enable_translation?: unknown;
+  watermark?: unknown;
+  output_format?: unknown;
+  return_last_frame?: unknown;
+  prompt_optimizer?: unknown;
+  shot_type?: unknown;
+  style?: unknown;
+  scenes?: unknown;
+  keyframes?: unknown;
+  audio_prompt?: unknown;
   provider?: unknown; // optional explicit override e.g. "piapi" for kling-v4.5-preview 480p
 }
 
@@ -80,7 +95,7 @@ export interface NormalizedJobSpec {
   resolution: string;
   aspectRatio: string | null;
   generateAudio: boolean | null;
-  inputImageKeys: string[];
+  inputImageKeys: string[]; // all validated user-owned R2 input keys (images, videos, audios)
   params: Record<string, unknown>; // validated model-specific payload fields (URLs/keys resolved at send time)
   estimatedUsd: number;
 }
@@ -120,6 +135,30 @@ export interface JobRow {
   created_at?: string;
 }
 
+export interface ModelCapabilities {
+  negative_prompt?: boolean;
+  r2_references?: boolean;
+  seed?: boolean;
+  camera_control?: boolean;
+  motion_control?: boolean;
+  output_formats?: ('mp4' | 'mov')[];
+  return_last_frame?: boolean;
+  prompt_optimizer?: boolean;
+  shot_type?: boolean;
+  watermark?: boolean;
+  enable_translation?: boolean;
+  scenes?: boolean;
+  keyframes?: boolean;
+  audio_prompt?: boolean;
+  style?: boolean;
+  multi_shots?: boolean;
+  elements?: boolean;
+  keep_original_sound?: boolean;
+  draft_final?: boolean;
+  edit?: boolean;
+  extend?: boolean;
+}
+
 export interface ModelAdapter {
   id: string;
   family: string;
@@ -129,6 +168,7 @@ export interface ModelAdapter {
   inputModes: string[];
   requiresTopup: boolean;
   pricingNote: string;
+  capabilities?: ModelCapabilities;
   validate(input: RawJobInput): { ok: true; spec: NormalizedJobSpec } | { ok: false; error: string; message: string };
   buildRequest(job: JobRow, ctx: SendContext, env: Env): Promise<BuiltProviderRequest>;
 }

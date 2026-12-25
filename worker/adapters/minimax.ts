@@ -3,8 +3,10 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
+  readNegativePrompt,
   readPrompt,
   readSeconds,
+  resolveRefField,
   resolveRefs,
   roundUsd,
   validateSeed,
@@ -162,6 +164,12 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
     inputModes: hasRefsSupport ? ['text', 'image', 'frames', 'reference'] : ['text', 'image', 'frames'],
     requiresTopup: true,
     pricingNote: cfg.pricingNote,
+    capabilities: {
+      negative_prompt: true,
+      r2_references: hasRefsSupport,
+      seed: cfg.allowSeed,
+      prompt_optimizer: true,
+    },
 
     validate(input: RawJobInput) {
       const prompt = readPrompt(input, 5000);
@@ -197,29 +205,45 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
       }
 
       const params: Record<string, unknown> = {};
+      const allR2Keys: string[] = [...imgCheck.r2Keys];
+
+      const negCheck = readNegativePrompt(input, 2000);
+      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+      if (negCheck.value) params.negative_prompt = negCheck.value;
+
+      if (input.prompt_optimizer !== undefined) {
+        if (typeof input.prompt_optimizer !== 'boolean') {
+          return { ok: false, error: 'input', message: 'prompt_optimizer must be boolean' };
+        }
+        params.prompt_optimizer = input.prompt_optimizer;
+      }
+
       let refImgCount = 0;
       let refVidCount = 0;
       let refAudCount = 0;
 
       if (input.reference_images !== undefined) {
         if (cfg.maxRefImages === 0) return { ok: false, error: 'input', message: `${cfg.id} does not accept reference_images` };
-        const c = validateUrlArray(input.reference_images, 'reference_images', 1, cfg.maxRefImages);
+        const c = validateUrlArray(input.reference_images, 'reference_images', 1, cfg.maxRefImages, 'image');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_images = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refImgCount = c.urls.length;
       }
       if (input.reference_videos !== undefined) {
         if (cfg.maxRefVideos === 0) return { ok: false, error: 'input', message: `${cfg.id} does not accept reference_videos` };
-        const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, cfg.maxRefVideos);
+        const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, cfg.maxRefVideos, 'video');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_videos = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refVidCount = c.urls.length;
       }
       if (input.reference_audios !== undefined) {
         if (cfg.maxRefAudios === 0) return { ok: false, error: 'input', message: `${cfg.id} does not accept reference_audios` };
-        const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, cfg.maxRefAudios);
+        const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, cfg.maxRefAudios, 'audio');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_audios = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refAudCount = c.urls.length;
       }
 
@@ -267,7 +291,7 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
           resolution: res,
           aspectRatio,
           generateAudio: null,
-          inputImageKeys: imgCheck.r2Keys,
+          inputImageKeys: Array.from(new Set(allR2Keys)),
           params,
           estimatedUsd: roundUsd(estimatedUsd),
         },
@@ -285,9 +309,14 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
       if (cfg.aspectSet && job.aspect_ratio) body.aspect_ratio = job.aspect_ratio;
       const imageRefs = Array.isArray(p.image_refs) ? (p.image_refs as string[]) : [];
       if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
-      if (p.reference_images) body.reference_images = p.reference_images;
-      if (p.reference_videos) body.reference_videos = p.reference_videos;
-      if (p.reference_audios) body.reference_audios = p.reference_audios;
+      const refImages = await resolveRefField(p.reference_images, ctx);
+      const refVideos = await resolveRefField(p.reference_videos, ctx);
+      const refAudios = await resolveRefField(p.reference_audios, ctx);
+      if (refImages) body.reference_images = refImages;
+      if (refVideos) body.reference_videos = refVideos;
+      if (refAudios) body.reference_audios = refAudios;
+      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
+      if (typeof p.prompt_optimizer === 'boolean') body.prompt_optimizer = p.prompt_optimizer;
       if (p.seed !== undefined) body.seed = p.seed;
 
       return {

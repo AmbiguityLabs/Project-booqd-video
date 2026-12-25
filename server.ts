@@ -134,8 +134,8 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 
-// Keep raw request bytes untouched for HMAC webhook verification and multipart image uploads.
-app.use(express.raw({ type: '*/*', limit: '12mb' }));
+// Keep raw request bytes untouched for HMAC webhook verification and multipart media uploads (up to 25 MB videos).
+app.use(express.raw({ type: '*/*', limit: '28mb' }));
 
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');

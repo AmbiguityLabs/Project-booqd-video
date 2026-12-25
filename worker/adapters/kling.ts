@@ -1,5 +1,4 @@
-import { BEATAPI_TASK_ID_RE, INPUT_KEY_RE, getBeatApiBaseUrl } from '../core/config.ts';
-import { isPublicHttpsUrl } from '../core/http.ts';
+import { BEATAPI_TASK_ID_RE, getBeatApiBaseUrl } from '../core/config.ts';
 import type {
   BuiltProviderRequest,
   Env,
@@ -8,18 +7,28 @@ import type {
   RawJobInput,
   SendContext,
 } from '../types.ts';
+import {
+  beatHeaders,
+  extractImageRefs,
+  readNegativePrompt,
+  readPrompt,
+  readSeconds,
+  resolveRefField,
+  resolveRefs,
+  roundUsd,
+  validateUrlArray,
+} from './shared.ts';
 
 /**
- * Verified directly from downloaded BeatAPI docs (2026-12-24):
+ * Verified directly from downloaded BeatAPI docs & live API contract (2026-12-24):
  * - docs/beatapi/models/kling-v4-5-preview.md
  * - docs/beatapi/models/kling-v4.md
  * - docs/beatapi/models/kling-v4-flash.md
  * - docs/beatapi/models/kling-v3.md
- * - docs/beatapi/_live_models.json & _live_video_pricing.json
+ * - kling-3-motion-control (active on BeatAPI; kling-2.6-motion-control retired 2026-12-23 with HTTP 410)
  *
- * NOTE: kling-2.6-motion-control & kling-3-motion-control are currently
- * unavailable (503 processing_unavailable) on BeatAPI live /v1/media/models.
- * They are intentionally omitted until BeatAPI re-enables them.
+ * NOTE: PiAPI routing is intentionally kept ONLY on kling-v4.5-preview 480p non-draft (cheapest lane).
+ * PiAPI omits enable_audio and rejects negative_prompt to avoid error 10003.
  */
 
 const V3_ASPECTS = new Set(['16:9', '9:16', '1:1']);
@@ -28,87 +37,66 @@ const V45_ASPECTS = new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']);
 const V4_ELEMENT_TAGS = new Set(['character', 'animal', 'prop', 'costume', 'scene', 'effect', 'others']);
 const V4_RESERVED_NAMES = /^(image_\d+|video_\d+|voice_\d+|keyframe_\d+|object_\d+|audio_\d+|first_frame|last_frame)$/i;
 const V4_ELEMENT_NAME_RE = /^[\p{L}\p{N}_]{1,20}$/u;
+const CAMERA_CONTROL_TYPES = new Set([
+  'simple',
+  'down_back',
+  'forward_up',
+  'right_turn_forward',
+  'left_turn_forward',
+]);
+const CAMERA_AXES = ['horizontal', 'vertical', 'pan', 'tilt', 'roll', 'zoom'] as const;
+const MOTION_ORIENTATIONS = new Set(['image', 'video']);
+const MOTION_BG_SOURCES = new Set(['image', 'video']);
 
-const roundUsd = (n: number): number => Math.round(n * 10000) / 10000;
-
-function readSeconds(input: RawJobInput, fallback = 5): number | null {
-  const raw = input.duration !== undefined ? input.duration : input.seconds;
-  if (raw === undefined) return fallback;
-  return typeof raw === 'number' && Number.isInteger(raw) ? raw : null;
-}
-
-function readPrompt(input: RawJobInput): string | null {
-  if (typeof input.prompt !== 'string') return null;
-  const trimmed = input.prompt.trim();
-  return trimmed.length >= 1 && trimmed.length <= 5000 ? trimmed : null;
-}
-
-function extractImageRefs(input: RawJobInput): { ok: true; refs: string[]; r2Keys: string[] } | { ok: false; message: string } {
-  const refs: string[] = [];
-  const r2Keys: string[] = [];
-
-  if (input.images !== undefined) {
-    if (!Array.isArray(input.images) || input.images.length === 0) {
-      return { ok: false, message: 'images must be a non-empty array' };
+function validateCameraControl(
+  raw: unknown,
+): { ok: true; value: Record<string, unknown> | undefined } | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, message: 'camera_control must be an object' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.type !== 'string' || !CAMERA_CONTROL_TYPES.has(obj.type)) {
+    return { ok: false, message: 'camera_control.type is invalid' };
+  }
+  const out: Record<string, unknown> = { type: obj.type };
+  if (obj.config !== undefined) {
+    if (!obj.config || typeof obj.config !== 'object' || Array.isArray(obj.config)) {
+      return { ok: false, message: 'camera_control.config must be an object' };
     }
-    for (const item of input.images) {
-      if (typeof item !== 'string') return { ok: false, message: 'each image must be a string' };
-      const trimmed = item.trim();
-      if (INPUT_KEY_RE.test(trimmed)) {
-        refs.push(trimmed);
-        r2Keys.push(trimmed);
-      } else if (isPublicHttpsUrl(trimmed)) {
-        refs.push(trimmed);
-      } else {
-        return { ok: false, message: 'images items must be public https:// URLs or valid R2 input keys' };
+    const cfg = obj.config as Record<string, unknown>;
+    const normalizedCfg: Record<string, number> = {};
+    for (const axis of CAMERA_AXES) {
+      if (cfg[axis] !== undefined) {
+        if (typeof cfg[axis] !== 'number' || !Number.isFinite(cfg[axis]) || cfg[axis] < -10 || cfg[axis] > 10) {
+          return { ok: false, message: `camera_control.config.${axis} must be a number between -10 and 10` };
+        }
+        normalizedCfg[axis] = cfg[axis] as number;
       }
     }
-    return { ok: true, refs, r2Keys };
+    out.config = normalizedCfg;
   }
-
-  const startKey = typeof input.start_image_key === 'string' && input.start_image_key.trim() ? input.start_image_key.trim() : null;
-  const endKey = typeof input.end_image_key === 'string' && input.end_image_key.trim() ? input.end_image_key.trim() : null;
-
-  if (endKey && !startKey) {
-    return { ok: false, message: 'end_image_key requires start_image_key' };
-  }
-  for (const key of [startKey, endKey].filter(Boolean) as string[]) {
-    if (!INPUT_KEY_RE.test(key)) return { ok: false, message: 'invalid R2 input image key' };
-    refs.push(key);
-    r2Keys.push(key);
-  }
-  return { ok: true, refs, r2Keys };
+  return { ok: true, value: out };
 }
 
-function validateUrlArray(
-  raw: unknown,
-  field: string,
-  min: number,
-  max: number,
-): { ok: true; urls: string[] } | { ok: false; message: string } {
-  if (!Array.isArray(raw) || raw.length < min || raw.length > max) {
-    return { ok: false, message: `${field} must have ${min}-${max} items` };
-  }
-  const urls: string[] = [];
-  for (const item of raw) {
-    if (!isPublicHttpsUrl(item)) {
-      return { ok: false, message: `${field} items must be public https:// URLs` };
+async function resolveElements(value: unknown, ctx: SendContext): Promise<Record<string, unknown>[] | undefined> {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const resolved: Record<string, unknown>[] = [];
+  for (const el of value) {
+    const obj = el as Record<string, unknown>;
+    const copy: Record<string, unknown> = { ...obj };
+    if (Array.isArray(obj.element_input_urls)) {
+      copy.element_input_urls = await resolveRefs(obj.element_input_urls as string[], ctx);
     }
-    urls.push(item);
+    if (Array.isArray(obj.element_input_video_urls)) {
+      copy.element_input_video_urls = await resolveRefs(obj.element_input_video_urls as string[], ctx);
+    }
+    if (Array.isArray(obj.element_input_audio_urls)) {
+      copy.element_input_audio_urls = await resolveRefs(obj.element_input_audio_urls as string[], ctx);
+    }
+    resolved.push(copy);
   }
-  return { ok: true, urls };
-}
-
-async function resolveRefs(refs: string[], ctx: SendContext): Promise<string[]> {
-  return Promise.all(refs.map((item) => (INPUT_KEY_RE.test(item) ? ctx.signKey(item) : Promise.resolve(item))));
-}
-
-function beatHeaders(env: Env, jobId: string): Record<string, string> {
-  return {
-    Authorization: `Bearer ${env.BEATAPI_KEY}`,
-    'Content-Type': 'application/json',
-    'Idempotency-Key': jobId,
-  };
+  return resolved;
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +111,10 @@ const klingV45Preview: ModelAdapter = {
   inputModes: ['text', 'image', 'frames', 'draft_final'],
   requiresTopup: true,
   pricingNote: 'BeatAPI: $0.049/s (480p draft), $0.1576/s (1080p). PiAPI: $0.0333/s (480p std).',
+  capabilities: {
+    negative_prompt: true,
+    draft_final: true,
+  },
 
   validate(input) {
     const hasDraftTask = input.draft_task_id !== undefined && input.draft_task_id !== null && input.draft_task_id !== '';
@@ -205,6 +197,12 @@ const klingV45Preview: ModelAdapter = {
       return { ok: false, error: 'input', message: 'generate_audio must be boolean' };
     }
 
+    const negCheck = readNegativePrompt(input, 2500);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value && provider === 'piapi') {
+      return { ok: false, error: 'input', message: 'negative_prompt is supported on BeatAPI routes only (use draft: true or 1080p)' };
+    }
+
     const mode = imgCheck.refs.length === 2 ? 'first_last' : imgCheck.refs.length === 1 ? 'i2v' : 't2v';
     const rate = provider === 'piapi' ? 0.0333 : res === '480p' ? 0.049 : 0.1576;
 
@@ -224,6 +222,7 @@ const klingV45Preview: ModelAdapter = {
         params: {
           image_refs: imgCheck.refs,
           ...(isDraft ? { draft: true } : {}),
+          ...(negCheck.value ? { negative_prompt: negCheck.value } : {}),
         },
         estimatedUsd: roundUsd(seconds * rate),
       },
@@ -294,6 +293,9 @@ const klingV45Preview: ModelAdapter = {
       generate_audio: job.generate_audio !== false,
     };
     if (params.draft) beatBody.draft = true;
+    if (typeof (params as Record<string, unknown>).negative_prompt === 'string') {
+      beatBody.negative_prompt = (params as Record<string, unknown>).negative_prompt;
+    }
     if (resolvedImages.length > 0) beatBody.images = resolvedImages;
 
     return {
@@ -317,6 +319,12 @@ const klingV4: ModelAdapter = {
   inputModes: ['text', 'image', 'frames', 'reference'],
   requiresTopup: true,
   pricingNote: '720p: $0.15/s (v2v $1.44 incl 8s ref + $0.09/s + $0.72/video element). 1080p: $0.23/s (v2v $2.24 + $0.14/s + $1.12/video element).',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+    elements: true,
+    keep_original_sound: true,
+  },
 
   validate(input) {
     const prompt = readPrompt(input);
@@ -347,22 +355,30 @@ const klingV4: ModelAdapter = {
     let elementsCount = 0;
     let videoElementsCount = 0;
 
+    const allR2Keys: string[] = [...imgCheck.r2Keys];
+    const negCheck = readNegativePrompt(input, 2500);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
     if (input.reference_images !== undefined) {
-      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10);
+      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10, 'image');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_images = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refImagesCount = c.urls.length;
     }
     if (input.reference_videos !== undefined) {
-      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5);
+      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5, 'video');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_videos = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refVideosCount = c.urls.length;
     }
     if (input.reference_audios !== undefined) {
-      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 3);
+      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 3, 'audio');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_audios = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refAudiosCount = c.urls.length;
     }
 
@@ -403,20 +419,23 @@ const klingV4: ModelAdapter = {
           return { ok: false, error: 'input', message: 'element needs either element_input_urls (2-4) or element_input_video_urls (1)' };
         }
         if (hasElImages) {
-          const c = validateUrlArray(obj.element_input_urls, 'element_input_urls', 2, 4);
+          const c = validateUrlArray(obj.element_input_urls, 'element_input_urls', 2, 4, 'image');
           if (!c.ok) return { ok: false, error: 'input', message: c.message };
           outEl.element_input_urls = c.urls;
+          allR2Keys.push(...c.r2Keys);
         }
         if (hasElVideo) {
-          const c = validateUrlArray(obj.element_input_video_urls, 'element_input_video_urls', 1, 1);
+          const c = validateUrlArray(obj.element_input_video_urls, 'element_input_video_urls', 1, 1, 'video');
           if (!c.ok) return { ok: false, error: 'input', message: c.message };
           outEl.element_input_video_urls = c.urls;
+          allR2Keys.push(...c.r2Keys);
           videoElementsCount++;
         }
         if (obj.element_input_audio_urls !== undefined) {
-          const c = validateUrlArray(obj.element_input_audio_urls, 'element_input_audio_urls', 1, 1);
+          const c = validateUrlArray(obj.element_input_audio_urls, 'element_input_audio_urls', 1, 1, 'audio');
           if (!c.ok) return { ok: false, error: 'input', message: c.message };
           outEl.element_input_audio_urls = c.urls;
+          allR2Keys.push(...c.r2Keys);
         }
         normalizedElements.push(outEl);
       }
@@ -489,7 +508,7 @@ const klingV4: ModelAdapter = {
         resolution: res,
         aspectRatio,
         generateAudio: true,
-        inputImageKeys: imgCheck.r2Keys,
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd(estimatedUsd),
       },
@@ -512,11 +531,16 @@ const klingV4: ModelAdapter = {
       body.aspect_ratio = job.aspect_ratio;
     }
 
-    if (p.reference_images) body.reference_images = p.reference_images;
-    if (p.reference_videos) body.reference_videos = p.reference_videos;
-    if (p.reference_audios) body.reference_audios = p.reference_audios;
-    if (p.elements) body.elements = p.elements;
+    const refImages = await resolveRefField(p.reference_images, ctx);
+    const refVideos = await resolveRefField(p.reference_videos, ctx);
+    const refAudios = await resolveRefField(p.reference_audios, ctx);
+    const elements = await resolveElements(p.elements, ctx);
+    if (refImages) body.reference_images = refImages;
+    if (refVideos) body.reference_videos = refVideos;
+    if (refAudios) body.reference_audios = refAudios;
+    if (elements) body.elements = elements;
     if (typeof p.keep_original_sound === 'boolean') body.keep_original_sound = p.keep_original_sound;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
 
     return {
       provider: 'beatapi',
@@ -539,6 +563,10 @@ const klingV4Flash: ModelAdapter = {
   inputModes: ['text', 'image', 'reference'],
   requiresTopup: true,
   pricingNote: '720p only: $0.0799/s (v2v $0.8568 incl 8s ref + $0.05355/s above 8s).',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+  },
 
   validate(input) {
     const prompt = readPrompt(input);
@@ -564,18 +592,25 @@ const klingV4Flash: ModelAdapter = {
     }
 
     const params: Record<string, unknown> = {};
+    const allR2Keys: string[] = [...imgCheck.r2Keys];
+    const negCheck = readNegativePrompt(input, 2500);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
     let refCount = 0;
     let refVideosCount = 0;
     if (input.reference_images !== undefined) {
-      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10);
+      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10, 'image');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_images = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refCount += c.urls.length;
     }
     if (input.reference_videos !== undefined) {
-      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5);
+      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5, 'video');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_videos = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refVideosCount = c.urls.length;
       refCount += c.urls.length;
     }
@@ -618,7 +653,7 @@ const klingV4Flash: ModelAdapter = {
         resolution: '720p',
         aspectRatio,
         generateAudio: true,
-        inputImageKeys: imgCheck.r2Keys,
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd(estimatedUsd),
       },
@@ -639,8 +674,11 @@ const klingV4Flash: ModelAdapter = {
     } else if (job.aspect_ratio) {
       body.aspect_ratio = job.aspect_ratio;
     }
-    if (p.reference_images) body.reference_images = p.reference_images;
-    if (p.reference_videos) body.reference_videos = p.reference_videos;
+    const refImages = await resolveRefField(p.reference_images, ctx);
+    const refVideos = await resolveRefField(p.reference_videos, ctx);
+    if (refImages) body.reference_images = refImages;
+    if (refVideos) body.reference_videos = refVideos;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
 
     return {
       provider: 'beatapi',
@@ -663,6 +701,13 @@ const klingV3: ModelAdapter = {
   inputModes: ['text', 'image', 'frames', 'multi_shots'],
   requiresTopup: true,
   pricingNote: 'std (720p): $0.11/s ($0.88/8s). pro (1080p): $0.13/s ($1.04/8s).',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+    multi_shots: true,
+    elements: true,
+    camera_control: true,
+  },
 
   validate(input) {
     const prompt = readPrompt(input);
@@ -692,7 +737,16 @@ const klingV3: ModelAdapter = {
     }
 
     const params: Record<string, unknown> = {};
+    const allR2Keys: string[] = [...imgCheck.r2Keys];
     if (imgCheck.refs.length > 0) params.image_refs = imgCheck.refs;
+
+    const negCheck = readNegativePrompt(input, 2500);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
+    const camCheck = validateCameraControl(input.camera_control);
+    if (!camCheck.ok) return { ok: false, error: 'input', message: camCheck.message };
+    if (camCheck.value) params.camera_control = camCheck.value;
 
     const multiShots = input.multi_shots === true;
     if (input.multi_shots !== undefined && typeof input.multi_shots !== 'boolean') {
@@ -743,17 +797,19 @@ const klingV3: ModelAdapter = {
         if (typeof obj.name !== 'string' || !obj.name.trim()) {
           return { ok: false, error: 'input', message: 'element name is required' };
         }
-        const urlsCheck = validateUrlArray(obj.element_input_urls, 'element_input_urls', 1, 4);
+        const urlsCheck = validateUrlArray(obj.element_input_urls, 'element_input_urls', 1, 4, 'image');
         if (!urlsCheck.ok) return { ok: false, error: 'input', message: urlsCheck.message };
+        allR2Keys.push(...urlsCheck.r2Keys);
         const outEl: Record<string, unknown> = {
           name: obj.name.trim(),
           element_input_urls: urlsCheck.urls,
         };
         if (typeof obj.description === 'string') outEl.description = obj.description;
         if (obj.element_input_audio_urls !== undefined) {
-          const aud = validateUrlArray(obj.element_input_audio_urls, 'element_input_audio_urls', 1, 1);
+          const aud = validateUrlArray(obj.element_input_audio_urls, 'element_input_audio_urls', 1, 1, 'audio');
           if (!aud.ok) return { ok: false, error: 'input', message: aud.message };
           outEl.element_input_audio_urls = aud.urls;
+          allR2Keys.push(...aud.r2Keys);
         }
         if (obj.start_time !== undefined || obj.end_time !== undefined) {
           if (
@@ -799,7 +855,7 @@ const klingV3: ModelAdapter = {
         resolution: res,
         aspectRatio,
         generateAudio: typeof soundRaw === 'boolean' ? soundRaw : multiShots,
-        inputImageKeys: imgCheck.r2Keys,
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd(seconds * rate),
       },
@@ -821,8 +877,134 @@ const klingV3: ModelAdapter = {
       body.multi_shots = true;
       body.multi_prompt = p.multi_prompt;
     }
-    if (p.elements) body.elements = p.elements;
+    const elements = await resolveElements(p.elements, ctx);
+    if (elements) body.elements = elements;
+    if (p.camera_control) body.camera_control = p.camera_control;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
     if (typeof p.sound === 'boolean') body.sound = p.sound;
+
+    return {
+      provider: 'beatapi',
+      url: `${getBeatApiBaseUrl(env)}/videos/tasks`,
+      headers: beatHeaders(env, job.id),
+      body,
+    };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// 5) Kling 3 Motion Control (BeatAPI active; kling-2.6-motion-control retired)
+// ---------------------------------------------------------------------------
+const kling3MotionControl: ModelAdapter = {
+  id: 'kling-3-motion-control',
+  family: 'kling',
+  displayName: 'Kling 3 Motion Control',
+  providers: ['beatapi'],
+  defaultProvider: 'beatapi',
+  inputModes: ['image', 'reference', 'motion_control'],
+  requiresTopup: true,
+  pricingNote: '720p $0.11/s, 1080p $0.16/s (image orientation max 10s, video orientation max 30s).',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+    motion_control: true,
+    keep_original_sound: true,
+  },
+
+  validate(input: RawJobInput) {
+    const res = input.resolution === undefined ? '720p' : input.resolution;
+    if (res !== '720p' && res !== '1080p') {
+      return { ok: false, error: 'input', message: 'kling-3-motion-control resolution must be 720p or 1080p' };
+    }
+
+    const orientation = input.character_orientation === undefined ? 'image' : input.character_orientation;
+    if (typeof orientation !== 'string' || !MOTION_ORIENTATIONS.has(orientation)) {
+      return { ok: false, error: 'input', message: 'character_orientation must be "image" or "video"' };
+    }
+
+    const maxSec = orientation === 'video' ? 30 : 10;
+    const seconds = readSeconds(input, Math.min(10, maxSec));
+    if (seconds === null || seconds < 3 || seconds > maxSec) {
+      return { ok: false, error: 'input', message: `duration must be integer 3-${maxSec} for character_orientation="${orientation}"` };
+    }
+
+    const imgCheck = extractImageRefs(input);
+    if (!imgCheck.ok) return { ok: false, error: 'input', message: imgCheck.message };
+    if (imgCheck.refs.length !== 1) {
+      return { ok: false, error: 'input', message: 'kling-3-motion-control requires exactly 1 character image in images' };
+    }
+
+    const vidCheck = validateUrlArray(input.reference_videos, 'reference_videos', 1, 1, 'video');
+    if (!vidCheck.ok) return { ok: false, error: 'input', message: vidCheck.message };
+
+    let prompt: string | null = null;
+    if (input.prompt !== undefined) {
+      const p = readPrompt(input, 5000);
+      if (!p) return { ok: false, error: 'input', message: 'prompt must be 1-5000 characters' };
+      prompt = p;
+    }
+
+    const negCheck = readNegativePrompt(input, 2500);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+
+    const params: Record<string, unknown> = {
+      image_refs: imgCheck.refs,
+      reference_videos: vidCheck.urls,
+      character_orientation: orientation,
+    };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
+    if (input.background_source !== undefined) {
+      if (typeof input.background_source !== 'string' || !MOTION_BG_SOURCES.has(input.background_source)) {
+        return { ok: false, error: 'input', message: 'background_source must be "image" or "video"' };
+      }
+      params.background_source = input.background_source;
+    }
+    if (input.keep_original_sound !== undefined) {
+      if (typeof input.keep_original_sound !== 'boolean') {
+        return { ok: false, error: 'input', message: 'keep_original_sound must be boolean' };
+      }
+      params.keep_original_sound = input.keep_original_sound;
+    }
+
+    const rate = res === '1080p' ? 0.16 : 0.11;
+    const allR2Keys = Array.from(new Set([...imgCheck.r2Keys, ...vidCheck.r2Keys]));
+
+    return {
+      ok: true,
+      spec: {
+        model: 'kling-3-motion-control',
+        family: 'kling',
+        provider: 'beatapi',
+        mode: 'reference',
+        prompt,
+        seconds,
+        resolution: res,
+        aspectRatio: null,
+        generateAudio: typeof input.keep_original_sound === 'boolean' ? input.keep_original_sound : true,
+        inputImageKeys: allR2Keys,
+        params,
+        estimatedUsd: roundUsd(seconds * rate),
+      },
+    };
+  },
+
+  async buildRequest(job: JobRow, ctx: SendContext, env: Env): Promise<BuiltProviderRequest> {
+    const p = (job.params_json || {}) as Record<string, unknown>;
+    const body: Record<string, unknown> = {
+      model: 'kling-3-motion-control',
+      resolution: job.resolution === '1080p' ? '1080p' : '720p',
+      character_orientation: p.character_orientation === 'video' ? 'video' : 'image',
+    };
+    if (job.prompt) body.prompt = job.prompt;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
+    if (typeof p.background_source === 'string') body.background_source = p.background_source;
+    if (typeof p.keep_original_sound === 'boolean') body.keep_original_sound = p.keep_original_sound;
+
+    const imageRefs = Array.isArray(p.image_refs) ? (p.image_refs as string[]) : [];
+    if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
+    const refVideos = await resolveRefField(p.reference_videos, ctx);
+    if (refVideos) body.reference_videos = refVideos;
 
     return {
       provider: 'beatapi',
@@ -838,4 +1020,5 @@ export const klingAdapters: ModelAdapter[] = [
   klingV4,
   klingV4Flash,
   klingV3,
+  kling3MotionControl,
 ];

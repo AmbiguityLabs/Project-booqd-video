@@ -3,10 +3,13 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
+  readNegativePrompt,
   readPrompt,
   readSeconds,
+  resolveRefField,
   resolveRefs,
   roundUsd,
+  validateSeed,
   validateUrlArray,
 } from './shared.ts';
 
@@ -53,6 +56,11 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
     inputModes: ['text', 'image', 'frames', 'reference'],
     requiresTopup: true,
     pricingNote: cfg.pricingNote,
+    capabilities: {
+      negative_prompt: true,
+      r2_references: true,
+      seed: true,
+    },
 
     validate(input: RawJobInput) {
       const prompt = readPrompt(input, 5000);
@@ -84,19 +92,33 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
       }
 
       const params: Record<string, unknown> = {};
+      const allR2Keys: string[] = [...imgCheck.r2Keys];
+
+      const negCheck = readNegativePrompt(input, 2000);
+      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+      if (negCheck.value) params.negative_prompt = negCheck.value;
+
+      if (input.seed !== undefined) {
+        const sc = validateSeed(input.seed, 0, 4294967295);
+        if (!sc.ok) return { ok: false, error: 'input', message: sc.message };
+        params.seed = sc.seed;
+      }
+
       let refImgCount = 0;
       let refVidCount = 0;
 
       if (input.reference_images !== undefined) {
-        const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10);
+        const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10, 'image');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_images = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refImgCount = c.urls.length;
       }
       if (input.reference_videos !== undefined) {
-        const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 3);
+        const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 3, 'video');
         if (!c.ok) return { ok: false, error: 'input', message: c.message };
         params.reference_videos = c.urls;
+        allR2Keys.push(...c.r2Keys);
         refVidCount = c.urls.length;
       }
 
@@ -129,7 +151,7 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
           resolution: res,
           aspectRatio: ar,
           generateAudio: true,
-          inputImageKeys: imgCheck.r2Keys,
+          inputImageKeys: Array.from(new Set(allR2Keys)),
           params,
           estimatedUsd: roundUsd((cfg.rates8s[res] / 8) * seconds),
         },
@@ -147,8 +169,12 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
       };
       const imageRefs = Array.isArray(p.image_refs) ? (p.image_refs as string[]) : [];
       if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
-      if (p.reference_images) body.reference_images = p.reference_images;
-      if (p.reference_videos) body.reference_videos = p.reference_videos;
+      const refImages = await resolveRefField(p.reference_images, ctx);
+      const refVideos = await resolveRefField(p.reference_videos, ctx);
+      if (refImages) body.reference_images = refImages;
+      if (refVideos) body.reference_videos = refVideos;
+      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
+      if (p.seed !== undefined) body.seed = p.seed;
 
       return {
         provider: 'beatapi',

@@ -4,6 +4,8 @@ export const MAX_TOPUP_BDT = 50_000;
 export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;          // 100 MB when Content-Length is known (zero-copy stream)
 export const MAX_BUFFERED_VIDEO_BYTES = 32 * 1024 * 1024;  // 32 MB when Content-Length is absent (safe for 128 MB isolate RAM)
 export const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_INPUT_VIDEO_BYTES = 25 * 1024 * 1024;
+export const MAX_INPUT_AUDIO_BYTES = 15 * 1024 * 1024;
 export const INPUT_URL_TTL_SEC = 24 * 3600;
 export const MAX_WEBHOOK_AGE_SEC = 300;
 export const MAX_POLL_SUBREQUESTS = 38;
@@ -37,9 +39,18 @@ export function computeCreditCost(estimatedUsd: number, env: Env): number | null
 }
 
 export const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-export const INPUT_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp)$/i;
-export const INPUT_KEY_RE =
+export const INPUT_MEDIA_EXTS = 'jpg|png|webp|mp4|mov|webm|mp3|wav|ogg|m4a';
+export const INPUT_FILE_RE = new RegExp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(${INPUT_MEDIA_EXTS})$`, 'i');
+export const INPUT_KEY_RE = new RegExp(
+  `^inputs\\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(${INPUT_MEDIA_EXTS}))$`,
+  'i',
+);
+export const INPUT_IMAGE_KEY_RE =
   /^inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp))$/i;
+export const INPUT_VIDEO_KEY_RE =
+  /^inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(mp4|mov|webm))$/i;
+export const INPUT_AUDIO_KEY_RE =
+  /^inputs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(mp3|wav|ogg|m4a))$/i;
 export const BEARER_RE = /^Bearer\s+[A-Za-z0-9._-]+$/;
 export const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const BEATAPI_TASK_ID_RE = /^task_[0-9A-Za-z]{32}$/;

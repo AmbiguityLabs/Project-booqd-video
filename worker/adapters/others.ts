@@ -3,8 +3,10 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
+  readNegativePrompt,
   readPrompt,
   readSeconds,
+  resolveRefField,
   resolveRefs,
   roundUsd,
   validateSeed,
@@ -36,6 +38,10 @@ const grokImagine15: ModelAdapter = {
   inputModes: ['text', 'image', 'reference'],
   requiresTopup: true,
   pricingNote: '480p $0.025/s, 720p $0.05/s, 1080p $0.09/s (max 1 ref image at 1080p).',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+  },
 
   validate(input: RawJobInput) {
     // Verified: grok-imagine-video-1.5 prompt.maxLength = 4096
@@ -64,12 +70,19 @@ const grokImagine15: ModelAdapter = {
     }
 
     const params: Record<string, unknown> = {};
+    const allR2Keys: string[] = [...imgCheck.r2Keys];
+
+    const negCheck = readNegativePrompt(input, 2000);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
     let refCount = 0;
     if (input.reference_images !== undefined) {
       const maxRefs = res === '1080p' ? 1 : 7;
-      const c = validateUrlArray(input.reference_images, 'reference_images', 1, maxRefs);
+      const c = validateUrlArray(input.reference_images, 'reference_images', 1, maxRefs, 'image');
       if (!c.ok) return { ok: false, error: 'input', message: res === '1080p' ? 'At 1080p, grok-imagine-video-1.5 accepts at most 1 reference_images' : c.message };
       params.reference_images = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refCount = c.urls.length;
     }
 
@@ -90,7 +103,7 @@ const grokImagine15: ModelAdapter = {
         resolution: res,
         aspectRatio: ar,
         generateAudio: null,
-        inputImageKeys: imgCheck.r2Keys,
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd((GROK_RATES_8S[res] / 8) * seconds),
       },
@@ -108,7 +121,9 @@ const grokImagine15: ModelAdapter = {
     };
     const imageRefs = Array.isArray(p.image_refs) ? (p.image_refs as string[]) : [];
     if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
-    if (p.reference_images) body.reference_images = p.reference_images;
+    const refImages = await resolveRefField(p.reference_images, ctx);
+    if (refImages) body.reference_images = refImages;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
   },
@@ -134,6 +149,12 @@ const pixverseV7: ModelAdapter = {
   inputModes: ['reference'],
   requiresTopup: true,
   pricingNote: '480p $0.0337/s, 720p $0.0675/s, 1080p $0.135/s, 2K $0.2531/s (references only).',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+    seed: true,
+    style: true,
+  },
 
   validate(input: RawJobInput) {
     const prompt = readPrompt(input, 5000);
@@ -162,25 +183,46 @@ const pixverseV7: ModelAdapter = {
     }
 
     const params: Record<string, unknown> = {};
+    const allR2Keys: string[] = [];
+
+    const negCheck = readNegativePrompt(input, 2000);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
+    if (input.seed !== undefined) {
+      const sc = validateSeed(input.seed, 0, 2147483647);
+      if (!sc.ok) return { ok: false, error: 'input', message: sc.message };
+      params.seed = sc.seed;
+    }
+    if (input.style !== undefined) {
+      if (typeof input.style !== 'string' || !input.style.trim() || input.style.trim().length > 64) {
+        return { ok: false, error: 'input', message: 'style must be 1-64 characters' };
+      }
+      params.style = input.style.trim();
+    }
+
     let refImgCount = 0;
     let refVidCount = 0;
     let refAudCount = 0;
     if (input.reference_images !== undefined) {
-      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 30);
+      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 30, 'image');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_images = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refImgCount = c.urls.length;
     }
     if (input.reference_videos !== undefined) {
-      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5);
+      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5, 'video');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_videos = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refVidCount = c.urls.length;
     }
     if (input.reference_audios !== undefined) {
-      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 5);
+      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 5, 'audio');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_audios = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refAudCount = c.urls.length;
     }
 
@@ -208,14 +250,14 @@ const pixverseV7: ModelAdapter = {
         resolution: res,
         aspectRatio: ar,
         generateAudio: true,
-        inputImageKeys: [],
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd(estimatedUsd),
       },
     };
   },
 
-  async buildRequest(job: JobRow, _ctx: SendContext, env: Env): Promise<BuiltProviderRequest> {
+  async buildRequest(job: JobRow, ctx: SendContext, env: Env): Promise<BuiltProviderRequest> {
     const p = (job.params_json || {}) as Record<string, unknown>;
     const body: Record<string, unknown> = {
       model: 'pixverse-v7',
@@ -225,9 +267,15 @@ const pixverseV7: ModelAdapter = {
       aspect_ratio: job.aspect_ratio || '16:9',
       generate_audio: true,
     };
-    if (p.reference_images) body.reference_images = p.reference_images;
-    if (p.reference_videos) body.reference_videos = p.reference_videos;
-    if (p.reference_audios) body.reference_audios = p.reference_audios;
+    const refImages = await resolveRefField(p.reference_images, ctx);
+    const refVideos = await resolveRefField(p.reference_videos, ctx);
+    const refAudios = await resolveRefField(p.reference_audios, ctx);
+    if (refImages) body.reference_images = refImages;
+    if (refVideos) body.reference_videos = refVideos;
+    if (refAudios) body.reference_audios = refAudios;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
+    if (p.seed !== undefined) body.seed = p.seed;
+    if (typeof p.style === 'string') body.style = p.style;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
   },
@@ -247,6 +295,11 @@ const magi2: ModelAdapter = {
   inputModes: ['text', 'image', 'frames', 'reference'],
   requiresTopup: true,
   pricingNote: '1080p only: $0.08/s ($0.64/8s) in every mode, with or without audio.',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+    seed: true,
+  },
 
   validate(input: RawJobInput) {
     const prompt = readPrompt(input, 5000);
@@ -266,23 +319,32 @@ const magi2: ModelAdapter = {
     if (imgCheck.refs.length > 2) return { ok: false, error: 'input', message: 'images accepts at most 2 items' };
 
     const params: Record<string, unknown> = {};
+    const allR2Keys: string[] = [...imgCheck.r2Keys];
+
+    const negCheck = readNegativePrompt(input, 2000);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
     let refTotal = 0;
     if (input.reference_images !== undefined) {
-      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10);
+      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 10, 'image');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_images = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
     if (input.reference_videos !== undefined) {
-      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5);
+      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5, 'video');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_videos = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
     if (input.reference_audios !== undefined) {
-      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 5);
+      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 5, 'audio');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_audios = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
 
@@ -327,7 +389,7 @@ const magi2: ModelAdapter = {
         resolution: '1080p',
         aspectRatio,
         generateAudio,
-        inputImageKeys: imgCheck.r2Keys,
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd(seconds * 0.08),
       },
@@ -349,9 +411,13 @@ const magi2: ModelAdapter = {
     } else if (job.aspect_ratio) {
       body.aspect_ratio = job.aspect_ratio;
     }
-    if (p.reference_images) body.reference_images = p.reference_images;
-    if (p.reference_videos) body.reference_videos = p.reference_videos;
-    if (p.reference_audios) body.reference_audios = p.reference_audios;
+    const refImages = await resolveRefField(p.reference_images, ctx);
+    const refVideos = await resolveRefField(p.reference_videos, ctx);
+    const refAudios = await resolveRefField(p.reference_audios, ctx);
+    if (refImages) body.reference_images = refImages;
+    if (refVideos) body.reference_videos = refVideos;
+    if (refAudios) body.reference_audios = refAudios;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
     if (p.seed !== undefined) body.seed = p.seed;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
@@ -373,6 +439,15 @@ const museVideo2: ModelAdapter = {
   inputModes: ['text', 'reference', 'edit', 'extend'],
   requiresTopup: true,
   pricingNote: '720p only: $0.01/s ($0.08/8s) — lowest-cost BeatAPI video model.',
+  capabilities: {
+    negative_prompt: true,
+    r2_references: true,
+    scenes: true,
+    keyframes: true,
+    audio_prompt: true,
+    edit: true,
+    extend: true,
+  },
 
   validate(input: RawJobInput) {
     const extra = input as unknown as Record<string, unknown>;
@@ -402,6 +477,12 @@ const museVideo2: ModelAdapter = {
     }
 
     const params: Record<string, unknown> = {};
+    const allR2Keys: string[] = [];
+
+    const negCheck = readNegativePrompt(input, 2000);
+    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
+    if (negCheck.value) params.negative_prompt = negCheck.value;
+
     if (extra.audio_prompt !== undefined) {
       if (!generateAudio) {
         return { ok: false, error: 'input', message: 'audio_prompt cannot be combined with generate_audio=false' };
@@ -414,21 +495,24 @@ const museVideo2: ModelAdapter = {
 
     let refTotal = 0;
     if (input.reference_images !== undefined) {
-      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 20);
+      const c = validateUrlArray(input.reference_images, 'reference_images', 1, 20, 'image');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_images = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
     if (input.reference_videos !== undefined) {
-      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5);
+      const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5, 'video');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_videos = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
     if (input.reference_audios !== undefined) {
-      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 5);
+      const c = validateUrlArray(input.reference_audios, 'reference_audios', 1, 5, 'audio');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_audios = c.urls;
+      allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
     if (refTotal > 20) {
@@ -507,14 +591,14 @@ const museVideo2: ModelAdapter = {
         resolution: '720p',
         aspectRatio: ar,
         generateAudio,
-        inputImageKeys: [],
+        inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd(seconds * 0.01),
       },
     };
   },
 
-  async buildRequest(job: JobRow, _ctx: SendContext, env: Env): Promise<BuiltProviderRequest> {
+  async buildRequest(job: JobRow, ctx: SendContext, env: Env): Promise<BuiltProviderRequest> {
     const p = (job.params_json || {}) as Record<string, unknown>;
     const body: Record<string, unknown> = {
       model: 'muse-video-2',
@@ -527,10 +611,14 @@ const museVideo2: ModelAdapter = {
     if (p.scenes) body.scenes = p.scenes;
     if (p.keyframes) body.keyframes = p.keyframes;
     if (p.audio_prompt) body.audio_prompt = p.audio_prompt;
+    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
     if (p.task_type) body.task_type = p.task_type;
-    if (p.reference_images) body.reference_images = p.reference_images;
-    if (p.reference_videos) body.reference_videos = p.reference_videos;
-    if (p.reference_audios) body.reference_audios = p.reference_audios;
+    const refImages = await resolveRefField(p.reference_images, ctx);
+    const refVideos = await resolveRefField(p.reference_videos, ctx);
+    const refAudios = await resolveRefField(p.reference_audios, ctx);
+    if (refImages) body.reference_images = refImages;
+    if (refVideos) body.reference_videos = refVideos;
+    if (refAudios) body.reference_audios = refAudios;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
   },

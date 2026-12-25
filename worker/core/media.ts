@@ -3,18 +3,49 @@ import {
   INPUT_FILE_RE,
   INPUT_URL_TTL_SEC,
   MAX_BUFFERED_VIDEO_BYTES,
+  MAX_INPUT_AUDIO_BYTES,
   MAX_INPUT_IMAGE_BYTES,
+  MAX_INPUT_VIDEO_BYTES,
   STRICT_UUID_RE,
   getApiBaseUrl,
   getInputSigningSecret,
   getMaxVideoBytes,
 } from './config.ts';
 import { authenticatedUserId } from './db.ts';
-import { jsonResponse, validHmacHex } from './http.ts';
+import { jsonResponse, parseSingleByteRange, validHmacHex } from './http.ts';
 
 declare const FixedLengthStream:
   | (new (length: number) => { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> })
   | undefined;
+
+export type MediaKind = 'image' | 'video' | 'audio';
+
+export interface DetectedMedia {
+  kind: MediaKind;
+  ext: string;
+  mime: string;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  jpg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  m4a: 'audio/mp4',
+};
+
+function asciiSlice(bytes: Uint8Array, start: number, end: number): string {
+  let out = '';
+  for (let i = start; i < end && i < bytes.byteLength; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
 
 export function detectImageFormat(bytes: Uint8Array): { ext: string; mime: string } | null {
   if (bytes.byteLength < 12) return null;
@@ -48,6 +79,59 @@ export function detectImageFormat(bytes: Uint8Array): { ext: string; mime: strin
   return null;
 }
 
+export function detectMediaFormat(bytes: Uint8Array): DetectedMedia | null {
+  const img = detectImageFormat(bytes);
+  if (img) return { kind: 'image', ...img };
+  if (bytes.byteLength < 12) return null;
+
+  // ISO Base Media File Format (MP4, MOV, M4A)
+  if (asciiSlice(bytes, 4, 8) === 'ftyp') {
+    const brand = asciiSlice(bytes, 8, 12).toLowerCase();
+    if (brand === 'qt  ') {
+      return { kind: 'video', ext: 'mov', mime: 'video/quicktime' };
+    }
+    if (brand.startsWith('m4a') || brand.startsWith('m4b')) {
+      return { kind: 'audio', ext: 'm4a', mime: 'audio/mp4' };
+    }
+    return { kind: 'video', ext: 'mp4', mime: 'video/mp4' };
+  }
+
+  // WebM / EBML
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return { kind: 'video', ext: 'webm', mime: 'video/webm' };
+  }
+
+  // WAV (RIFF....WAVE)
+  if (asciiSlice(bytes, 0, 4) === 'RIFF' && asciiSlice(bytes, 8, 12) === 'WAVE') {
+    return { kind: 'audio', ext: 'wav', mime: 'audio/wav' };
+  }
+
+  // OGG
+  if (asciiSlice(bytes, 0, 4) === 'OggS') {
+    return { kind: 'audio', ext: 'ogg', mime: 'audio/ogg' };
+  }
+
+  // MP3 (ID3 tag or MPEG frame sync)
+  if (
+    asciiSlice(bytes, 0, 3) === 'ID3' ||
+    (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 0x06) !== 0)
+  ) {
+    return { kind: 'audio', ext: 'mp3', mime: 'audio/mpeg' };
+  }
+
+  return null;
+}
+
+export function getMaxInputBytes(kind: MediaKind): number {
+  if (kind === 'video') return MAX_INPUT_VIDEO_BYTES;
+  if (kind === 'audio') return MAX_INPUT_AUDIO_BYTES;
+  return MAX_INPUT_IMAGE_BYTES;
+}
+
+export function getMimeByExt(ext: string | undefined): string {
+  return MIME_BY_EXT[(ext || '').toLowerCase()] || 'application/octet-stream';
+}
+
 async function signInputFrameToken(env: Env, key: string, expiresAtSec: number): Promise<string> {
   const secret = getInputSigningSecret(env);
   if (!secret) throw new Error('missing_input_signing_secret');
@@ -73,9 +157,10 @@ export async function handleUploadInputFrame(req: Request, env: Env): Promise<Re
   const uid = await authenticatedUserId(req, env);
   if (!uid) return jsonResponse(env, { error: 'login' }, 401);
 
+  const hardUploadCap = Math.max(MAX_INPUT_IMAGE_BYTES, MAX_INPUT_VIDEO_BYTES, MAX_INPUT_AUDIO_BYTES);
   const declaredLen = Number(req.headers.get('Content-Length'));
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_INPUT_IMAGE_BYTES + 65_536) {
-    return jsonResponse(env, { error: 'image_too_large' }, 413);
+  if (Number.isFinite(declaredLen) && declaredLen > hardUploadCap + 128_000) {
+    return jsonResponse(env, { error: 'media_too_large' }, 413);
   }
 
   let rawBuffer: ArrayBuffer;
@@ -86,30 +171,38 @@ export async function handleUploadInputFrame(req: Request, env: Env): Promise<Re
     if (!file || typeof file === 'string') {
       return jsonResponse(env, { error: 'missing_file' }, 400);
     }
-    if (file.size > MAX_INPUT_IMAGE_BYTES) {
-      return jsonResponse(env, { error: 'image_too_large' }, 413);
+    if (file.size > hardUploadCap) {
+      return jsonResponse(env, { error: 'media_too_large' }, 413);
     }
     rawBuffer = await file.arrayBuffer();
   } else {
     rawBuffer = await req.arrayBuffer();
   }
 
-  if (rawBuffer.byteLength === 0 || rawBuffer.byteLength > MAX_INPUT_IMAGE_BYTES) {
-    return jsonResponse(
-      env,
-      { error: rawBuffer.byteLength === 0 ? 'empty_file' : 'image_too_large' },
-      rawBuffer.byteLength === 0 ? 400 : 413,
-    );
+  if (rawBuffer.byteLength === 0) {
+    return jsonResponse(env, { error: 'empty_file' }, 400);
+  }
+  if (rawBuffer.byteLength > hardUploadCap) {
+    return jsonResponse(env, { error: 'media_too_large' }, 413);
   }
 
   const bytes = new Uint8Array(rawBuffer);
-  const fmt = detectImageFormat(bytes);
-  if (!fmt) return jsonResponse(env, { error: 'unsupported_image_type' }, 400);
+  const fmt = detectMediaFormat(bytes);
+  if (!fmt) return jsonResponse(env, { error: 'unsupported_media_type' }, 400);
+
+  const maxForKind = getMaxInputBytes(fmt.kind);
+  if (bytes.byteLength > maxForKind) {
+    return jsonResponse(
+      env,
+      { error: fmt.kind === 'image' ? 'image_too_large' : 'media_too_large' },
+      413,
+    );
+  }
 
   const key = `inputs/${uid}/${crypto.randomUUID()}.${fmt.ext}`;
   await env.VIDEOS.put(key, bytes, { httpMetadata: { contentType: fmt.mime } });
   const url = await buildSignedInputUrl(env, key, Date.now());
-  return jsonResponse(env, { key, url, mime: fmt.mime, size: bytes.byteLength });
+  return jsonResponse(env, { key, url, mime: fmt.mime, kind: fmt.kind, size: bytes.byteLength });
 }
 
 export async function handleServeInputFrame(req: Request, env: Env, uid: string, file: string): Promise<Response> {
@@ -131,24 +224,50 @@ export async function handleServeInputFrame(req: Request, env: Env, uid: string,
   }
 
   const ext = file.split('.').pop()?.toLowerCase();
-  const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+  const mime = getMimeByExt(ext);
   const head = await env.VIDEOS.head(key);
   if (!head) return jsonResponse(env, { error: 'not_found' }, 404);
 
   const headers: Record<string, string> = {
     'Content-Type': mime,
-    'Content-Length': String(head.size),
+    'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, max-age=3600',
     'X-Content-Type-Options': 'nosniff',
   };
-  if (req.method === 'HEAD') return new Response(null, { status: 200, headers });
+  if (req.method === 'HEAD') {
+    return new Response(null, { status: 200, headers: { ...headers, 'Content-Length': String(head.size) } });
+  }
+
+  const rangeSpec = parseSingleByteRange(req.headers.get('Range'), head.size);
+  if (rangeSpec?.invalid) {
+    return new Response(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${head.size}` } });
+  }
+  if (rangeSpec) {
+    const slice = await env.VIDEOS.get(key, {
+      range: { offset: rangeSpec.offset, length: rangeSpec.length },
+    });
+    if (!slice) return jsonResponse(env, { error: 'not_found' }, 404);
+    return new Response(slice.body, {
+      status: 206,
+      headers: {
+        ...headers,
+        'Content-Length': String(rangeSpec.length),
+        'Content-Range': `bytes ${rangeSpec.start}-${rangeSpec.end}/${head.size}`,
+      },
+    });
+  }
 
   const obj = await env.VIDEOS.get(key);
   if (!obj) return jsonResponse(env, { error: 'not_found' }, 404);
-  return new Response(obj.body, { status: 200, headers });
+  return new Response(obj.body, { status: 200, headers: { ...headers, 'Content-Length': String(head.size) } });
 }
 
-export async function streamVideoToR2(env: Env, key: string, videoResponse: Response): Promise<void> {
+export async function streamVideoToR2(
+  env: Env,
+  key: string,
+  videoResponse: Response,
+  contentType = 'video/mp4',
+): Promise<void> {
   const rawLen = videoResponse.headers.get('Content-Length');
   const declaredLen = rawLen !== null ? Number(rawLen) : NaN;
 
@@ -162,11 +281,11 @@ export async function streamVideoToR2(env: Env, key: string, videoResponse: Resp
       const { readable, writable } = new FixedLengthStream(declaredLen);
       await Promise.all([
         videoResponse.body.pipeTo(writable),
-        env.VIDEOS.put(key, readable, { httpMetadata: { contentType: 'video/mp4' } }),
+        env.VIDEOS.put(key, readable, { httpMetadata: { contentType } }),
       ]);
       return;
     }
-    await env.VIDEOS.put(key, videoResponse.body, { httpMetadata: { contentType: 'video/mp4' } });
+    await env.VIDEOS.put(key, videoResponse.body, { httpMetadata: { contentType } });
     return;
   }
 
@@ -188,7 +307,23 @@ export async function streamVideoToR2(env: Env, key: string, videoResponse: Resp
   }
   if (total === 0) throw new Error('empty_video_body');
 
-  await env.VIDEOS.put(key, new Blob(chunks as BlobPart[], { type: 'video/mp4' }), {
-    httpMetadata: { contentType: 'video/mp4' },
+  await env.VIDEOS.put(key, new Blob(chunks as BlobPart[], { type: contentType }), {
+    httpMetadata: { contentType },
   });
+}
+
+export async function saveLastFrameToR2(
+  env: Env,
+  userId: string,
+  jobId: string,
+  imageResponse: Response,
+): Promise<string | null> {
+  const buf = await imageResponse.arrayBuffer();
+  if (buf.byteLength === 0 || buf.byteLength > MAX_INPUT_IMAGE_BYTES) return null;
+  const bytes = new Uint8Array(buf);
+  const fmt = detectImageFormat(bytes);
+  if (!fmt) return null;
+  const key = `inputs/${userId}/${jobId}.${fmt.ext}`;
+  await env.VIDEOS.put(key, bytes, { httpMetadata: { contentType: fmt.mime } });
+  return key;
 }

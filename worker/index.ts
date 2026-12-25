@@ -1,6 +1,8 @@
 import {
   IDEMPOTENCY_KEY_RE,
+  INPUT_IMAGE_KEY_RE,
   INPUT_KEY_RE,
+  INPUT_MEDIA_EXTS,
   STRICT_UUID_RE,
   TERMINAL_FAIL_STATUSES,
   computeCreditCost,
@@ -14,11 +16,14 @@ import {
   buildSignedInputUrl,
   handleServeInputFrame,
   handleUploadInputFrame,
+  saveLastFrameToR2,
   streamVideoToR2,
 } from './core/media.ts';
 import { handleTopup, handleVerifyTakaWebhook } from './core/payments.ts';
 import { getAdapter, listAdapters } from './core/registry.ts';
 import type { Env, JobRow, RawJobInput, SubrequestBudget } from './types.ts';
+
+const INPUT_ROUTE_RE = new RegExp(`^\\/inputs\\/([0-9a-f-]{36})\\/([0-9a-f-]{36}\\.(?:${INPUT_MEDIA_EXTS}))$`, 'i');
 
 async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestBudget | null = null): Promise<void> {
   if (!retry && !(await rpc<boolean>(env, 'claim_job', { p_job: job.id }, budget))) return;
@@ -127,6 +132,7 @@ async function handleListModels(env: Env): Promise<Response> {
     input_modes: a.inputModes,
     requires_topup: a.requiresTopup,
     pricing_note: a.pricingNote,
+    capabilities: a.capabilities ?? {},
   }));
   return jsonResponse(env, { data: models });
 }
@@ -226,8 +232,9 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     }
   }
 
-  const startKey = spec.inputImageKeys[0] ?? null;
-  const endKey = spec.inputImageKeys[1] ?? null;
+  const imageOnlyKeys = spec.inputImageKeys.filter((k) => INPUT_IMAGE_KEY_RE.test(k));
+  const startKey = imageOnlyKeys[0] ?? null;
+  const endKey = imageOnlyKeys[1] ?? null;
 
   let cost: number | null = null;
   const rpcArgs: Record<string, unknown> = {
@@ -321,6 +328,19 @@ async function handleReadJobOrVideo(req: Request, env: Env, kind: 'jobs' | 'vide
       responseBody.model = job.model ?? null;
       responseBody.provider = job.provider ?? null;
       responseBody.draft_task_id = canExposeDraftTaskId ? job.provider_task_id : null;
+      if (Boolean((job.params_json as { return_last_frame?: unknown } | null)?.return_last_frame)) {
+        let lastFrameKey: string | null = null;
+        if (job.status === 'done') {
+          for (const ext of ['jpg', 'png', 'webp']) {
+            const candidate = `inputs/${uid}/${job.id}.${ext}`;
+            if (await env.VIDEOS.head(candidate)) {
+              lastFrameKey = candidate;
+              break;
+            }
+          }
+        }
+        responseBody.last_frame_key = lastFrameKey;
+      }
     }
     return jsonResponse(env, responseBody);
   }
@@ -332,12 +352,13 @@ async function handleReadJobOrVideo(req: Request, env: Env, kind: 'jobs' | 'vide
   const head = await env.VIDEOS.head(job.video_key);
   if (!head) return jsonResponse(env, { error: 'not_ready' }, 404);
 
+  const isMov = job.video_key.toLowerCase().endsWith('.mov');
   const baseHeaders = corsHeaders(env, {
-    'Content-Type': 'video/mp4',
+    'Content-Type': isMov ? 'video/quicktime' : 'video/mp4',
     'Cache-Control': 'private, no-store',
     'X-Content-Type-Options': 'nosniff',
     'Accept-Ranges': 'bytes',
-    'Content-Disposition': 'inline; filename="video.mp4"',
+    'Content-Disposition': isMov ? 'inline; filename="video.mov"' : 'inline; filename="video.mp4"',
   });
 
   if (req.method === 'HEAD') {
@@ -407,7 +428,14 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
   const payload = (await res.json().catch(() => null)) as {
     data?: {
       status?: unknown;
-      output?: { url?: unknown; video?: unknown; video_url?: unknown; media?: { url?: unknown }[] };
+      output?: {
+        url?: unknown;
+        video?: unknown;
+        video_url?: unknown;
+        media?: { url?: unknown }[];
+        last_frame?: unknown;
+        last_frame_url?: unknown;
+      };
     };
   } | null;
   const t = payload?.data;
@@ -442,12 +470,32 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
     return;
   }
 
-  const key = `${j.user_id}/${j.id}.mp4`;
+  const isMov = (j.params_json as { output_format?: unknown } | null)?.output_format === 'mov';
+  const outExt = isMov ? 'mov' : 'mp4';
+  const outContentType = isMov ? 'video/quicktime' : 'video/mp4';
+  const key = `${j.user_id}/${j.id}.${outExt}`;
   try {
-    await streamVideoToR2(env, key, videoRes);
+    await streamVideoToR2(env, key, videoRes, outContentType);
   } catch {
     await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'media_too_large' }, budget).catch(() => {});
     return;
+  }
+
+  const wantsLastFrame = Boolean((j.params_json as { return_last_frame?: unknown } | null)?.return_last_frame);
+  if (!isPi && wantsLastFrame && j.user_id && budget.hasBudget(2)) {
+    const lastFrameUrl = t?.output?.last_frame || t?.output?.last_frame_url;
+    if (typeof lastFrameUrl === 'string' && lastFrameUrl && isAllowedVideoUrl(lastFrameUrl, env)) {
+      try {
+        budget.take(1);
+        const frameRes = await fetch(lastFrameUrl, { redirect: 'manual' });
+        const frameCt = (frameRes.headers.get('Content-Type') || '').toLowerCase();
+        if (frameRes.ok && frameCt.startsWith('image/')) {
+          await saveLastFrameToR2(env, j.user_id, j.id, frameRes);
+        }
+      } catch {
+        // Optional last frame fetch must never block completing the video job.
+      }
+    }
   }
 
   await rpc(env, 'finish_job', { p_job: j.id, p_video_key: key }, budget);
@@ -545,7 +593,7 @@ export default {
       if (req.method === 'POST' && pathname === '/uploads') return await handleUploadInputFrame(req, env);
       if (req.method === 'POST' && pathname === '/jobs') return await handleCreateJob(req, env);
 
-      const inputMatch = pathname.match(/^\/inputs\/([0-9a-f-]{36})\/([0-9a-f-]{36}\.(?:jpg|png|webp))$/i);
+      const inputMatch = pathname.match(INPUT_ROUTE_RE);
       if ((req.method === 'GET' || req.method === 'HEAD') && inputMatch) {
         return await handleServeInputFrame(req, env, inputMatch[1], inputMatch[2]);
       }

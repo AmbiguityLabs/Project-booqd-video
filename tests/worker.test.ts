@@ -18,14 +18,17 @@ function makeR2(): R2BucketLike {
       const buf = store.get(key);
       return buf ? { size: buf.byteLength } : null;
     },
-    async get(key: string) {
+    async get(key: string, options?: { range?: { offset: number; length: number } }) {
       const buf = store.get(key);
       if (!buf) return null;
+      const slice = options?.range
+        ? buf.subarray(options.range.offset, options.range.offset + options.range.length)
+        : buf;
       return {
-        size: buf.byteLength,
+        size: slice.byteLength,
         body: new ReadableStream({
           start(controller) {
-            controller.enqueue(buf);
+            controller.enqueue(slice);
             controller.close();
           },
         }),
@@ -840,4 +843,493 @@ test('explicit provider=beatapi 480p job without params.draft stays on BeatAPI',
   assert.equal(built.provider, 'beatapi');
   assert.ok(built.url.includes('api.beatapi.io/v1/videos/tasks'));
 });
+
+// ---------------------------------------------------------------------------
+// 8. Upgraded provider features across families & media uploads
+// ---------------------------------------------------------------------------
+test('GET /models exposes 35 models with capabilities metadata and excludes retired kling-2.6-motion-control', async () => {
+  const res = await worker.fetch(new Request('https://api.example.com/models'), makeEnv());
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { data: { id: string; capabilities?: Record<string, unknown> }[] };
+  assert.equal(body.data.length, 35);
+  assert.equal(body.data.some((m) => m.id === 'kling-2.6-motion-control'), false);
+
+  const motion = body.data.find((m) => m.id === 'kling-3-motion-control');
+  assert.ok(motion, 'kling-3-motion-control must be listed');
+  assert.equal(motion.capabilities?.motion_control, true);
+  assert.equal(motion.capabilities?.r2_references, true);
+
+  const seedance25 = body.data.find((m) => m.id === 'seedance-2.5');
+  assert.ok(seedance25);
+  assert.deepEqual(seedance25.capabilities?.output_formats, ['mp4', 'mov']);
+  assert.equal(seedance25.capabilities?.return_last_frame, true);
+});
+
+test('kling-3-motion-control enforces orientation duration cap and resolves R2 image + video keys', async () => {
+  const adapter = getAdapter('kling-3-motion-control')!;
+  const imgKey = `inputs/${USER_A}/11111111-1111-4111-8111-222222222222.png`;
+  const vidKey = `inputs/${USER_A}/33333333-3333-4333-8333-444444444444.mp4`;
+
+  // image orientation rejects duration > 10
+  const tooLongImg = adapter.validate({
+    model: 'kling-3-motion-control',
+    character_orientation: 'image',
+    duration: 15,
+    resolution: '720p',
+    images: [imgKey],
+    reference_videos: [vidKey],
+  });
+  assert.equal(tooLongImg.ok, false);
+
+  // video orientation accepts up to 30s with optional BeatAPI controls
+  const okVideo = adapter.validate({
+    model: 'kling-3-motion-control',
+    character_orientation: 'video',
+    duration: 20,
+    resolution: '1080p',
+    images: [imgKey],
+    reference_videos: [vidKey],
+    background_source: 'video',
+    keep_original_sound: false,
+    prompt: 'Dance smoothly',
+    negative_prompt: 'blurry, jitter',
+  });
+  assert.equal(okVideo.ok, true);
+  if (!okVideo.ok) return;
+  assert.equal(okVideo.spec.provider, 'beatapi');
+  assert.equal(okVideo.spec.estimatedUsd, 3.2);
+  assert.deepEqual(okVideo.spec.inputImageKeys.sort(), [imgKey, vidKey].sort());
+
+  const built = await adapter.buildRequest(
+    {
+      id: JOB_1,
+      model: 'kling-3-motion-control',
+      provider: 'beatapi',
+      prompt: okVideo.spec.prompt,
+      seconds: okVideo.spec.seconds,
+      resolution: okVideo.spec.resolution,
+      params_json: okVideo.spec.params,
+      created_at: '2026-12-24T12:00:00.000Z',
+    },
+    { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://signed.example.com/${k}` },
+    makeEnv(),
+  );
+  assert.equal(built.provider, 'beatapi');
+  assert.equal(built.body.character_orientation, 'video');
+  assert.equal(built.body.background_source, 'video');
+  assert.equal(built.body.keep_original_sound, false);
+  assert.equal(built.body.negative_prompt, 'blurry, jitter');
+  assert.deepEqual(built.body.images, [`https://signed.example.com/${imgKey}`]);
+  assert.deepEqual(built.body.reference_videos, [`https://signed.example.com/${vidKey}`]);
+});
+
+test('kling-v4.5-preview blocks negative_prompt on PiAPI 480p and forwards it on BeatAPI routes', async () => {
+  const kling = getAdapter('kling-v4.5-preview')!;
+
+  const piRejected = kling.validate({
+    model: 'kling-v4.5-preview',
+    prompt: 'A cat walking',
+    duration: 5,
+    resolution: '480p',
+    negative_prompt: 'watermark, blur',
+  });
+  assert.equal(piRejected.ok, false);
+
+  for (const tc of [
+    { name: 'beatapi 480p draft', resolution: '480p', draft: true },
+    { name: 'beatapi 1080p', resolution: '1080p', draft: false },
+  ]) {
+    const ok = kling.validate({
+      model: 'kling-v4.5-preview',
+      prompt: 'A cat walking',
+      duration: 5,
+      resolution: tc.resolution,
+      ...(tc.draft ? { draft: true } : {}),
+      negative_prompt: 'watermark, blur',
+    });
+    assert.equal(ok.ok, true, tc.name);
+    if (!ok.ok) continue;
+    assert.equal(ok.spec.provider, 'beatapi', tc.name);
+    const built = await kling.buildRequest(
+      {
+        id: JOB_1,
+        model: 'kling-v4.5-preview',
+        provider: 'beatapi',
+        prompt: ok.spec.prompt,
+        seconds: ok.spec.seconds,
+        resolution: ok.spec.resolution,
+        aspect_ratio: ok.spec.aspectRatio,
+        generate_audio: ok.spec.generateAudio,
+        params_json: ok.spec.params,
+        created_at: '2026-12-24T12:00:00.000Z',
+      },
+      { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://signed.example.com/${k}` },
+      makeEnv(),
+    );
+    assert.equal(built.body.negative_prompt, 'watermark, blur', tc.name);
+  }
+});
+
+test('kling-v3 validates and forwards camera_control', async () => {
+  const klingV3 = getAdapter('kling-v3')!;
+
+  const badType = klingV3.validate({
+    model: 'kling-v3',
+    prompt: 'Mountain flyover',
+    camera_control: { type: 'orbit_invalid' },
+  });
+  assert.equal(badType.ok, false);
+
+  const badAxis = klingV3.validate({
+    model: 'kling-v3',
+    prompt: 'Mountain flyover',
+    camera_control: { type: 'simple', config: { zoom: 15 } },
+  });
+  assert.equal(badAxis.ok, false);
+
+  const ok = klingV3.validate({
+    model: 'kling-v3',
+    prompt: 'Mountain flyover',
+    resolution: '1080p',
+    camera_control: { type: 'simple', config: { pan: -4, zoom: 6 } },
+    negative_prompt: 'fog',
+  });
+  assert.equal(ok.ok, true);
+  if (!ok.ok) return;
+
+  const built = await klingV3.buildRequest(
+    {
+      id: JOB_1,
+      model: 'kling-v3',
+      provider: 'beatapi',
+      prompt: ok.spec.prompt,
+      seconds: ok.spec.seconds,
+      resolution: ok.spec.resolution,
+      aspect_ratio: ok.spec.aspectRatio,
+      params_json: ok.spec.params,
+      created_at: '2026-12-24T12:00:00.000Z',
+    },
+    { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://signed.example.com/${k}` },
+    makeEnv(),
+  );
+  assert.deepEqual(built.body.camera_control, { type: 'simple', config: { pan: -4, zoom: 6 } });
+  assert.equal(built.body.negative_prompt, 'fog');
+});
+
+test('POST /uploads and GET /inputs/:uid/:file handle image, video, and audio with byte-range 206', async () => {
+  const env = makeEnv();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const mp4Bytes = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0]);
+  const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 36, 0, 0, 0, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20]);
+
+  await withMockFetch(
+    (call) => authHandler(call.url, call.headers) || jsonRes({ error: 'unexpected' }, 500),
+    async () => {
+      for (const sample of [
+        { name: 'png', bytes: pngBytes, expectedKind: 'image', expectedMime: 'image/png' },
+        { name: 'mp4', bytes: mp4Bytes, expectedKind: 'video', expectedMime: 'video/mp4' },
+        { name: 'wav', bytes: wavBytes, expectedKind: 'audio', expectedMime: 'audio/wav' },
+      ]) {
+        const upRes = await worker.fetch(
+          new Request('https://api.example.com/uploads', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer user-a-token', 'Content-Type': sample.expectedMime },
+            body: sample.bytes,
+          }),
+          env,
+        );
+        assert.equal(upRes.status, 200, `${sample.name} upload status`);
+        const upJson = (await upRes.json()) as { key: string; url: string; mime: string; kind: string; size: number };
+        assert.equal(upJson.kind, sample.expectedKind, sample.name);
+        assert.equal(upJson.mime, sample.expectedMime, sample.name);
+        assert.equal(upJson.size, sample.bytes.byteLength, sample.name);
+
+        const getRes = await worker.fetch(new Request(upJson.url), env);
+        assert.equal(getRes.status, 200, `${sample.name} full GET`);
+        assert.equal(getRes.headers.get('Content-Type'), sample.expectedMime);
+        assert.equal(getRes.headers.get('Accept-Ranges'), 'bytes');
+
+        const rangeRes = await worker.fetch(
+          new Request(upJson.url, { headers: { Range: 'bytes=4-7' } }),
+          env,
+        );
+        assert.equal(rangeRes.status, 206, `${sample.name} range GET`);
+        assert.equal(rangeRes.headers.get('Content-Range'), `bytes 4-7/${sample.bytes.byteLength}`);
+        const sliceBytes = new Uint8Array(await rangeRes.arrayBuffer());
+        assert.deepEqual(sliceBytes, sample.bytes.subarray(4, 8));
+      }
+    },
+  );
+});
+
+test('seedance-2.5 MOV output and return_last_frame save video/quicktime + last frame image in R2', async () => {
+  const env = makeEnv();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const movBytes = new Uint8Array([0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20]);
+
+  const runningJob: JobRow = {
+    id: JOB_1,
+    user_id: USER_A,
+    model: 'seedance-2.5',
+    provider: 'beatapi',
+    seconds: 5,
+    resolution: '720p',
+    provider_task_id: 'task_seedance_mov_1',
+    params_json: { output_format: 'mov', return_last_frame: true },
+  };
+
+  let finishedVideoKey = '';
+  await withMockFetch(
+    (call) => {
+      if (call.url.endsWith('/rest/v1/rpc/claim_running_batch')) return jsonRes([runningJob]);
+      if (call.method === 'PATCH' && call.url.includes('/rest/v1/jobs')) return jsonRes([]);
+      if (call.method === 'GET' && call.url.includes('status=eq.sending')) return jsonRes([]);
+      if (call.method === 'GET' && call.url.includes('status=eq.queued')) return jsonRes([]);
+      if (call.url === 'https://api.beatapi.io/v1/tasks/task_seedance_mov_1') {
+        return jsonRes({
+          data: {
+            status: 'succeeded',
+            output: {
+              url: 'https://cdn.beatapi.io/out/clip.mov',
+              last_frame_url: 'https://cdn.beatapi.io/out/last.png',
+            },
+          },
+        });
+      }
+      if (call.url === 'https://cdn.beatapi.io/out/clip.mov') {
+        return new Response(movBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'video/quicktime', 'Content-Length': String(movBytes.byteLength) },
+        });
+      }
+      if (call.url === 'https://cdn.beatapi.io/out/last.png') {
+        return new Response(pngBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png', 'Content-Length': String(pngBytes.byteLength) },
+        });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/finish_job')) {
+        finishedVideoKey = String((call.body as { p_video_key: string }).p_video_key);
+        return jsonRes(true);
+      }
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      await worker.scheduled({}, env);
+    },
+  );
+
+  assert.equal(finishedVideoKey, `${USER_A}/${JOB_1}.mov`);
+  assert.ok(await env.VIDEOS.head(`inputs/${USER_A}/${JOB_1}.png`), 'last frame image must be persisted in R2');
+
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.includes(`id=eq.${JOB_1}&user_id=eq.${USER_A}`)) {
+        return jsonRes([
+          {
+            id: JOB_1,
+            status: 'done',
+            video_key: finishedVideoKey,
+            cost: 100,
+            review_reason: null,
+            model: 'seedance-2.5',
+            provider: 'beatapi',
+            params_json: { output_format: 'mov', return_last_frame: true },
+            provider_task_id: 'task_seedance_mov_1',
+          },
+        ]);
+      }
+      return jsonRes([]);
+    },
+    async () => {
+      const jobRes = await worker.fetch(
+        new Request(`https://api.example.com/jobs/${JOB_1}`, { headers: { Authorization: 'Bearer user-a-token' } }),
+        env,
+      );
+      assert.equal(jobRes.status, 200);
+      const jobJson = (await jobRes.json()) as Record<string, unknown>;
+      assert.equal(jobJson.last_frame_key, `inputs/${USER_A}/${JOB_1}.png`);
+
+      const vidRes = await worker.fetch(
+        new Request(`https://api.example.com/videos/${JOB_1}`, { headers: { Authorization: 'Bearer user-a-token' } }),
+        env,
+      );
+      assert.equal(vidRes.status, 200);
+      assert.equal(vidRes.headers.get('Content-Type'), 'video/quicktime');
+      assert.equal(vidRes.headers.get('Content-Disposition'), 'inline; filename="video.mov"');
+    },
+  );
+});
+
+test('other model families accept and forward new provider features and R2 reference keys', async () => {
+  const refImg = `inputs/${USER_A}/11111111-1111-4111-8111-aaaaaaaaaaaa.jpg`;
+  const refVid = `inputs/${USER_A}/22222222-2222-4222-8222-bbbbbbbbbbbb.mp4`;
+  const refAud = `inputs/${USER_A}/33333333-3333-4333-8333-cccccccccccc.mp3`;
+
+  const cases: { input: Record<string, unknown>; expectBody: Record<string, unknown>; expectR2: string[] }[] = [
+    {
+      input: {
+        model: 'veo-3.1',
+        prompt: 'Forest light',
+        resolution: '720p',
+        reference_images: [refImg],
+        negative_prompt: 'blur',
+        seed: 42,
+      },
+      expectBody: { negative_prompt: 'blur', seed: 42, reference_images: [`https://s/${refImg}`] },
+      expectR2: [refImg],
+    },
+    {
+      input: {
+        model: 'gemini-omni-1.2-flash',
+        prompt: 'Neon street',
+        duration: 5,
+        reference_images: [refImg],
+        reference_videos: [refVid],
+        negative_prompt: 'flicker',
+        seed: 7,
+      },
+      expectBody: {
+        negative_prompt: 'flicker',
+        seed: 7,
+        reference_images: [`https://s/${refImg}`],
+        reference_videos: [`https://s/${refVid}`],
+      },
+      expectR2: [refImg, refVid],
+    },
+    {
+      input: {
+        model: 'minimax-h3',
+        prompt: 'Calm lake',
+        duration: 6,
+        reference_audios: [refAud],
+        negative_prompt: 'shake',
+        prompt_optimizer: true,
+      },
+      expectBody: {
+        negative_prompt: 'shake',
+        prompt_optimizer: true,
+        reference_audios: [`https://s/${refAud}`],
+      },
+      expectR2: [refAud],
+    },
+    {
+      input: {
+        model: 'wan-3.0',
+        prompt: 'Ocean cliff',
+        duration: 5,
+        shot_type: 'multi',
+        watermark: false,
+        negative_prompt: 'text',
+      },
+      expectBody: { shot_type: 'multi', watermark: false, negative_prompt: 'text' },
+      expectR2: [],
+    },
+    {
+      input: {
+        model: 'pixverse-v7',
+        prompt: 'Anime rooftop',
+        duration: 5,
+        reference_images: [refImg],
+        style: 'anime',
+        seed: 123,
+        negative_prompt: 'lowres',
+      },
+      expectBody: {
+        style: 'anime',
+        seed: 123,
+        negative_prompt: 'lowres',
+        reference_images: [`https://s/${refImg}`],
+      },
+      expectR2: [refImg],
+    },
+    {
+      input: {
+        model: 'muse-video-2',
+        prompt: 'Desert wind',
+        duration: 6,
+        reference_audios: [refAud],
+        negative_prompt: 'artifacts',
+      },
+      expectBody: { negative_prompt: 'artifacts', reference_audios: [`https://s/${refAud}`] },
+      expectR2: [refAud],
+    },
+  ];
+
+  const env = makeEnv();
+  for (const tc of cases) {
+    const id = String(tc.input.model);
+    const adapter = getAdapter(id)!;
+    const check = adapter.validate(tc.input as { model: string });
+    assert.equal(check.ok, true, `${id} validate`);
+    if (!check.ok) continue;
+    assert.deepEqual(check.spec.inputImageKeys.sort(), tc.expectR2.sort(), `${id} r2 keys`);
+
+    const built = await adapter.buildRequest(
+      {
+        id: JOB_1,
+        model: id,
+        provider: 'beatapi',
+        prompt: check.spec.prompt,
+        seconds: check.spec.seconds,
+        resolution: check.spec.resolution,
+        aspect_ratio: check.spec.aspectRatio,
+        generate_audio: check.spec.generateAudio,
+        params_json: check.spec.params,
+        created_at: '2026-12-24T12:00:00.000Z',
+      },
+      { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://s/${k}` },
+      env,
+    );
+    for (const [k, v] of Object.entries(tc.expectBody)) {
+      assert.deepEqual(built.body[k], v, `${id} body.${k}`);
+    }
+  }
+});
+
+test('POST /jobs stores only image R2 keys in p_start_image_key/p_end_image_key', async () => {
+  const env = makeEnv();
+  const refVid = `inputs/${USER_A}/22222222-2222-4222-8222-bbbbbbbbbbbb.mp4`;
+  const refAud = `inputs/${USER_A}/33333333-3333-4333-8333-cccccccccccc.mp3`;
+  await env.VIDEOS.put(refVid, new Uint8Array([0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]));
+  await env.VIDEOS.put(refAud, new Uint8Array([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 0, 0, 0]));
+
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/create_job')) return jsonRes(JOB_1);
+      if (call.url.endsWith('/rest/v1/rpc/claim_job')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/set_task')) return jsonRes(true);
+      if (call.url.startsWith(`${env.SUPABASE_URL}/rest/v1/jobs`)) {
+        return jsonRes([{ created_at: '2026-12-24T12:00:00.000Z' }]);
+      }
+      if (call.url.includes('api.beatapi.io/v1/videos/tasks')) return jsonRes({ data: { id: DRAFT_TASK_ID } });
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        postJobReq({
+          key: 'idem_r2_non_img_01',
+          model: 'minimax-h3',
+          prompt: 'Soundtrack clip',
+          duration: 6,
+          reference_videos: [refVid],
+          reference_audios: [refAud],
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const rpcCall = calls.find((c) => c.url.endsWith('/rest/v1/rpc/create_job'));
+      assert.ok(rpcCall);
+      const args = rpcCall.body as Record<string, unknown>;
+      assert.equal(args.p_start_image_key, null);
+      assert.equal(args.p_end_image_key, null);
+    },
+  );
+});
+
 
