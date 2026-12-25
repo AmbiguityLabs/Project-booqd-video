@@ -3,7 +3,6 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
-  readNegativePrompt,
   readPrompt,
   readSeconds,
   resolveRefField,
@@ -14,9 +13,10 @@ import {
 } from './shared.ts';
 
 /**
- * Verified directly from docs/beatapi/_live_models.json & _live_video_pricing.json (2026-12-24).
+ * Verified directly against official BeatAPI docs (https://beatapi.io/docs/api-reference/video-api/):
  * Covers ALL 5 live Wan & HappyWan models:
  *   wan-3.0, wan-3.0-prime, happywan, happywan-prime, happywan-beta
+ * (happyhorse-1.0 and happyhorse-1.1 retired 2026-12-12 — excluded.)
  */
 
 const WAN_ASPECTS = new Set(['16:9', '9:16', '1:1', '4:3', '3:4']);
@@ -24,7 +24,6 @@ const HW_ASPECTS = new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adapti
 const HW_BETA_ASPECTS = new Set(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']);
 const RES_3 = new Set(['480p', '720p', '1080p']);
 const TASK_TYPES = new Set(['auto', 'reference', 'edit', 'extend']);
-const SHOT_TYPES = new Set(['single', 'multi']);
 
 function createWanAdapter(id: 'wan-3.0' | 'wan-3.0-prime'): ModelAdapter {
   const isPrime = id === 'wan-3.0-prime';
@@ -53,10 +52,7 @@ function createWanAdapter(id: 'wan-3.0' | 'wan-3.0-prime'): ModelAdapter {
       ? '480p $0.0544/s, 720p $0.112/s, 1080p $0.224/s (2x with ref video).'
       : '480p $0.0365/s, 720p $0.073/s, 1080p $0.146/s (2x with ref video).',
     capabilities: {
-      negative_prompt: true,
       r2_references: true,
-      shot_type: true,
-      watermark: true,
     },
 
     validate(input: RawJobInput) {
@@ -84,23 +80,6 @@ function createWanAdapter(id: 'wan-3.0' | 'wan-3.0-prime'): ModelAdapter {
 
       const params: Record<string, unknown> = {};
       const allR2Keys: string[] = [...imgCheck.r2Keys];
-
-      const negCheck = readNegativePrompt(input, 2000);
-      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-      if (negCheck.value) params.negative_prompt = negCheck.value;
-
-      if (input.shot_type !== undefined) {
-        if (typeof input.shot_type !== 'string' || !SHOT_TYPES.has(input.shot_type)) {
-          return { ok: false, error: 'input', message: 'shot_type must be "single" or "multi"' };
-        }
-        params.shot_type = input.shot_type;
-      }
-      if (input.watermark !== undefined) {
-        if (typeof input.watermark !== 'boolean') {
-          return { ok: false, error: 'input', message: 'watermark must be boolean' };
-        }
-        params.watermark = input.watermark;
-      }
 
       let refVidCount = 0;
       let refAudCount = 0;
@@ -166,9 +145,6 @@ function createWanAdapter(id: 'wan-3.0' | 'wan-3.0-prime'): ModelAdapter {
       const refAudios = await resolveRefField(p.reference_audios, ctx);
       if (refVideos) body.reference_videos = refVideos;
       if (refAudios) body.reference_audios = refAudios;
-      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
-      if (typeof p.shot_type === 'string') body.shot_type = p.shot_type;
-      if (typeof p.watermark === 'boolean') body.watermark = p.watermark;
 
       return {
         provider: 'beatapi',
@@ -206,7 +182,6 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
       ? '480p $0.0529/s, 720p $0.1059/s, 1080p $0.2118/s (lower ref video rate).'
       : '480p $0.0353/s, 720p $0.0706/s, 1080p $0.1412/s.',
     capabilities: {
-      negative_prompt: true,
       r2_references: true,
       seed: true,
       edit: true,
@@ -249,10 +224,6 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
       const allR2Keys: string[] = [...imgCheck.r2Keys];
       if (taskType) params.task_type = taskType;
       if (taskType === 'edit' && (rawDur === undefined || rawDur === -1)) params.omit_duration = true;
-
-      const negCheck = readNegativePrompt(input, 2000);
-      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-      if (negCheck.value) params.negative_prompt = negCheck.value;
 
       let refImgCount = 0;
       let refVidCount = 0;
@@ -369,7 +340,6 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
       if (refImages) body.reference_images = refImages;
       if (refVideos) body.reference_videos = refVideos;
       if (refAudios) body.reference_audios = refAudios;
-      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
       if (p.seed !== undefined) body.seed = p.seed;
 
       return {

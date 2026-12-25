@@ -3,7 +3,6 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
-  readNegativePrompt,
   readPrompt,
   readSeconds,
   resolveRefField,
@@ -420,7 +419,6 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
     requiresTopup: true,
     pricingNote: cfg.pricingNote,
     capabilities: {
-      negative_prompt: !cfg.fixedPerVideo,
       r2_references: true,
       seed: cfg.allowSeed,
       return_last_frame: cfg.allowReturnLastFrame,
@@ -525,14 +523,6 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
 
       const params: Record<string, unknown> = {};
       const allR2Keys: string[] = [...imgCheck.r2Keys];
-      const negCheck = readNegativePrompt(input, 2000);
-      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-      if (negCheck.value) {
-        if (cfg.fixedPerVideo) {
-          return { ok: false, error: 'input', message: `${cfg.id} does not support negative_prompt` };
-        }
-        params.negative_prompt = negCheck.value;
-      }
 
       let refImgCount = 0;
       let refVidCount = 0;
@@ -607,6 +597,9 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
       if (input.task_type !== undefined) {
         if (!cfg.allowTaskType || typeof input.task_type !== 'string' || !TASK_TYPES.has(input.task_type)) {
           return { ok: false, error: 'input', message: `${cfg.id} task_type invalid or unsupported` };
+        }
+        if (isDraft && (input.task_type === 'edit' || input.task_type === 'extend')) {
+          return { ok: false, error: 'input', message: 'draft cannot edit or extend a video; task_type must be auto or reference' };
         }
         params.task_type = input.task_type;
       }
@@ -687,7 +680,6 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
       if (refImages) body.reference_images = refImages;
       if (refVideos) body.reference_videos = refVideos;
       if (refAudios) body.reference_audios = refAudios;
-      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
       if (p.seed !== undefined) body.seed = p.seed;
       if (p.output_format) body.output_format = p.output_format;
       if (typeof p.return_last_frame === 'boolean') body.return_last_frame = p.return_last_frame;

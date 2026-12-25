@@ -3,7 +3,6 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
-  readNegativePrompt,
   readPrompt,
   readSeconds,
   resolveRefField,
@@ -39,7 +38,6 @@ const grokImagine15: ModelAdapter = {
   requiresTopup: true,
   pricingNote: '480p $0.025/s, 720p $0.05/s, 1080p $0.09/s (max 1 ref image at 1080p).',
   capabilities: {
-    negative_prompt: true,
     r2_references: true,
   },
 
@@ -71,10 +69,6 @@ const grokImagine15: ModelAdapter = {
 
     const params: Record<string, unknown> = {};
     const allR2Keys: string[] = [...imgCheck.r2Keys];
-
-    const negCheck = readNegativePrompt(input, 2000);
-    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-    if (negCheck.value) params.negative_prompt = negCheck.value;
 
     let refCount = 0;
     if (input.reference_images !== undefined) {
@@ -123,7 +117,6 @@ const grokImagine15: ModelAdapter = {
     if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
     const refImages = await resolveRefField(p.reference_images, ctx);
     if (refImages) body.reference_images = refImages;
-    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
   },
@@ -150,10 +143,7 @@ const pixverseV7: ModelAdapter = {
   requiresTopup: true,
   pricingNote: '480p $0.0337/s, 720p $0.0675/s, 1080p $0.135/s, 2K $0.2531/s (references only).',
   capabilities: {
-    negative_prompt: true,
     r2_references: true,
-    seed: true,
-    style: true,
   },
 
   validate(input: RawJobInput) {
@@ -184,22 +174,6 @@ const pixverseV7: ModelAdapter = {
 
     const params: Record<string, unknown> = {};
     const allR2Keys: string[] = [];
-
-    const negCheck = readNegativePrompt(input, 2000);
-    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-    if (negCheck.value) params.negative_prompt = negCheck.value;
-
-    if (input.seed !== undefined) {
-      const sc = validateSeed(input.seed, 0, 2147483647);
-      if (!sc.ok) return { ok: false, error: 'input', message: sc.message };
-      params.seed = sc.seed;
-    }
-    if (input.style !== undefined) {
-      if (typeof input.style !== 'string' || !input.style.trim() || input.style.trim().length > 64) {
-        return { ok: false, error: 'input', message: 'style must be 1-64 characters' };
-      }
-      params.style = input.style.trim();
-    }
 
     let refImgCount = 0;
     let refVidCount = 0;
@@ -273,9 +247,6 @@ const pixverseV7: ModelAdapter = {
     if (refImages) body.reference_images = refImages;
     if (refVideos) body.reference_videos = refVideos;
     if (refAudios) body.reference_audios = refAudios;
-    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
-    if (p.seed !== undefined) body.seed = p.seed;
-    if (typeof p.style === 'string') body.style = p.style;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
   },
@@ -296,7 +267,6 @@ const magi2: ModelAdapter = {
   requiresTopup: true,
   pricingNote: '1080p only: $0.08/s ($0.64/8s) in every mode, with or without audio.',
   capabilities: {
-    negative_prompt: true,
     r2_references: true,
     seed: true,
   },
@@ -320,10 +290,6 @@ const magi2: ModelAdapter = {
 
     const params: Record<string, unknown> = {};
     const allR2Keys: string[] = [...imgCheck.r2Keys];
-
-    const negCheck = readNegativePrompt(input, 2000);
-    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-    if (negCheck.value) params.negative_prompt = negCheck.value;
 
     let refTotal = 0;
     if (input.reference_images !== undefined) {
@@ -417,7 +383,6 @@ const magi2: ModelAdapter = {
     if (refImages) body.reference_images = refImages;
     if (refVideos) body.reference_videos = refVideos;
     if (refAudios) body.reference_audios = refAudios;
-    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
     if (p.seed !== undefined) body.seed = p.seed;
 
     return { provider: 'beatapi', url: `${getBeatApiBaseUrl(env)}/videos/tasks`, headers: beatHeaders(env, job.id), body };
@@ -440,7 +405,6 @@ const museVideo2: ModelAdapter = {
   requiresTopup: true,
   pricingNote: '720p only: $0.01/s ($0.08/8s) — lowest-cost BeatAPI video model.',
   capabilities: {
-    negative_prompt: true,
     r2_references: true,
     scenes: true,
     keyframes: true,
@@ -478,10 +442,6 @@ const museVideo2: ModelAdapter = {
 
     const params: Record<string, unknown> = {};
     const allR2Keys: string[] = [];
-
-    const negCheck = readNegativePrompt(input, 2000);
-    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-    if (negCheck.value) params.negative_prompt = negCheck.value;
 
     if (extra.audio_prompt !== undefined) {
       if (!generateAudio) {
@@ -568,8 +528,8 @@ const museVideo2: ModelAdapter = {
           return { ok: false, error: 'input', message: 'each keyframe must be an object' };
         }
         const obj = k as { timestamp?: unknown; prompt?: unknown };
-        if (typeof obj.timestamp !== 'number' || obj.timestamp < 0 || obj.timestamp > 30) {
-          return { ok: false, error: 'input', message: 'keyframe timestamp must be 0-30' };
+        if (typeof obj.timestamp !== 'number' || !Number.isFinite(obj.timestamp) || obj.timestamp < 0 || obj.timestamp > seconds) {
+          return { ok: false, error: 'input', message: `keyframe timestamp must be 0-${seconds}` };
         }
         if (typeof obj.prompt !== 'string' || !obj.prompt.trim() || obj.prompt.length > 2000) {
           return { ok: false, error: 'input', message: 'keyframe prompt must be 1-2000 chars' };
@@ -611,7 +571,6 @@ const museVideo2: ModelAdapter = {
     if (p.scenes) body.scenes = p.scenes;
     if (p.keyframes) body.keyframes = p.keyframes;
     if (p.audio_prompt) body.audio_prompt = p.audio_prompt;
-    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
     if (p.task_type) body.task_type = p.task_type;
     const refImages = await resolveRefField(p.reference_images, ctx);
     const refVideos = await resolveRefField(p.reference_videos, ctx);

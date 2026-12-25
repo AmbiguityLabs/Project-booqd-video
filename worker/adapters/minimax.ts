@@ -3,7 +3,6 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
-  readNegativePrompt,
   readPrompt,
   readSeconds,
   resolveRefField,
@@ -165,10 +164,8 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
     requiresTopup: true,
     pricingNote: cfg.pricingNote,
     capabilities: {
-      negative_prompt: true,
       r2_references: hasRefsSupport,
       seed: cfg.allowSeed,
-      prompt_optimizer: true,
     },
 
     validate(input: RawJobInput) {
@@ -206,17 +203,6 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
 
       const params: Record<string, unknown> = {};
       const allR2Keys: string[] = [...imgCheck.r2Keys];
-
-      const negCheck = readNegativePrompt(input, 2000);
-      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-      if (negCheck.value) params.negative_prompt = negCheck.value;
-
-      if (input.prompt_optimizer !== undefined) {
-        if (typeof input.prompt_optimizer !== 'boolean') {
-          return { ok: false, error: 'input', message: 'prompt_optimizer must be boolean' };
-        }
-        params.prompt_optimizer = input.prompt_optimizer;
-      }
 
       let refImgCount = 0;
       let refVidCount = 0;
@@ -315,8 +301,6 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
       if (refImages) body.reference_images = refImages;
       if (refVideos) body.reference_videos = refVideos;
       if (refAudios) body.reference_audios = refAudios;
-      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
-      if (typeof p.prompt_optimizer === 'boolean') body.prompt_optimizer = p.prompt_optimizer;
       if (p.seed !== undefined) body.seed = p.seed;
 
       return {

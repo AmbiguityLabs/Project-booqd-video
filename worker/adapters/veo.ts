@@ -3,11 +3,9 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
-  readNegativePrompt,
   readPrompt,
   resolveRefField,
   resolveRefs,
-  validateSeed,
   validateUrlArray,
 } from './shared.ts';
 
@@ -36,9 +34,7 @@ const veo31: ModelAdapter = {
   requiresTopup: true,
   pricingNote: 'Fixed 8s (with audio): Lite $0.15/$0.25/$0.75, Fast $0.30/$0.40/$0.90 (720p/1080p/4K). Quality tier retired.',
   capabilities: {
-    negative_prompt: true,
     r2_references: true,
-    seed: true,
     enable_translation: true,
     watermark: true,
   },
@@ -79,16 +75,6 @@ const veo31: ModelAdapter = {
     const params: Record<string, unknown> = { quality: rawQuality };
     const allR2Keys: string[] = [...imgCheck.r2Keys];
 
-    const negCheck = readNegativePrompt(input, 2000);
-    if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-    if (negCheck.value) params.negative_prompt = negCheck.value;
-
-    if (input.seed !== undefined) {
-      const sc = validateSeed(input.seed, 0, 4294967295);
-      if (!sc.ok) return { ok: false, error: 'input', message: sc.message };
-      params.seed = sc.seed;
-    }
-
     let refImgCount = 0;
     if (input.reference_images !== undefined) {
       const c = validateUrlArray(input.reference_images, 'reference_images', 1, 3, 'image');
@@ -98,6 +84,9 @@ const veo31: ModelAdapter = {
       refImgCount = c.urls.length;
     }
 
+    if (refImgCount > 0 && ar === 'auto') {
+      return { ok: false, error: 'input', message: 'veo-3.1 aspect_ratio="auto" is not accepted with reference_images; use 16:9 or 9:16' };
+    }
     if (imgCheck.refs.length > 0 && refImgCount > 0) {
       return { ok: false, error: 'input', message: 'images cannot be combined with reference_images' };
     }
@@ -150,8 +139,6 @@ const veo31: ModelAdapter = {
     if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
     const refImages = await resolveRefField(p.reference_images, ctx);
     if (refImages) body.reference_images = refImages;
-    if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
-    if (p.seed !== undefined) body.seed = p.seed;
     if (typeof p.enable_translation === 'boolean') body.enable_translation = p.enable_translation;
     if (typeof p.watermark === 'string') body.watermark = p.watermark;
 

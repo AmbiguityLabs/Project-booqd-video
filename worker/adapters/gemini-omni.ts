@@ -3,13 +3,11 @@ import type { BuiltProviderRequest, Env, JobRow, ModelAdapter, RawJobInput, Send
 import {
   beatHeaders,
   extractImageRefs,
-  readNegativePrompt,
   readPrompt,
   readSeconds,
   resolveRefField,
   resolveRefs,
   roundUsd,
-  validateSeed,
   validateUrlArray,
 } from './shared.ts';
 
@@ -57,9 +55,7 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
     requiresTopup: true,
     pricingNote: cfg.pricingNote,
     capabilities: {
-      negative_prompt: true,
       r2_references: true,
-      seed: true,
     },
 
     validate(input: RawJobInput) {
@@ -93,16 +89,6 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
 
       const params: Record<string, unknown> = {};
       const allR2Keys: string[] = [...imgCheck.r2Keys];
-
-      const negCheck = readNegativePrompt(input, 2000);
-      if (!negCheck.ok) return { ok: false, error: 'input', message: negCheck.message };
-      if (negCheck.value) params.negative_prompt = negCheck.value;
-
-      if (input.seed !== undefined) {
-        const sc = validateSeed(input.seed, 0, 4294967295);
-        if (!sc.ok) return { ok: false, error: 'input', message: sc.message };
-        params.seed = sc.seed;
-      }
 
       let refImgCount = 0;
       let refVidCount = 0;
@@ -173,8 +159,6 @@ function createOmniAdapter(cfg: OmniConfig): ModelAdapter {
       const refVideos = await resolveRefField(p.reference_videos, ctx);
       if (refImages) body.reference_images = refImages;
       if (refVideos) body.reference_videos = refVideos;
-      if (typeof p.negative_prompt === 'string') body.negative_prompt = p.negative_prompt;
-      if (p.seed !== undefined) body.seed = p.seed;
 
       return {
         provider: 'beatapi',

@@ -190,7 +190,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     const draftTaskId = spec.params.draft_task_id;
     const [draftJob] = await db<JobRow[]>(
       env,
-      `jobs?provider_task_id=eq.${encodeURIComponent(draftTaskId)}&user_id=eq.${uid}&select=id,seconds,status,model,params_json`,
+      `jobs?provider_task_id=eq.${encodeURIComponent(draftTaskId)}&user_id=eq.${uid}&select=id,seconds,status,model,params_json,created_at`,
     );
     const isDraftRow = Boolean((draftJob?.params_json as { draft?: unknown } | null)?.draft);
     if (!draftJob || draftJob.status !== 'done' || draftJob.model !== spec.model || !isDraftRow) {
@@ -199,6 +199,17 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
         {
           error: 'invalid_draft',
           message: 'Source job must be your completed draft of the same model.',
+        },
+        400,
+      );
+    }
+    const draftCreatedMs = typeof draftJob.created_at === 'string' ? Date.parse(draftJob.created_at) : NaN;
+    if (Number.isFinite(draftCreatedMs) && Date.now() - draftCreatedMs > 7 * 24 * 3600 * 1000) {
+      return jsonResponse(
+        env,
+        {
+          error: 'invalid_draft',
+          message: 'Draft must be no older than 7 days.',
         },
         400,
       );
@@ -432,9 +443,7 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
         url?: unknown;
         video?: unknown;
         video_url?: unknown;
-        media?: { url?: unknown }[];
-        last_frame?: unknown;
-        last_frame_url?: unknown;
+        media?: { type?: unknown; url?: unknown; mime_type?: unknown }[];
       };
     };
   } | null;
@@ -446,9 +455,12 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
     return;
   }
 
+  const videoMediaItem = Array.isArray(t?.output?.media)
+    ? t.output.media.find((m) => m && m.type === 'video' && typeof m.url === 'string') || t.output.media[0]
+    : undefined;
   const videoUrl = isPi
     ? t?.output?.video || t?.output?.video_url
-    : t?.output?.url || t?.output?.media?.[0]?.url;
+    : t?.output?.url || videoMediaItem?.url;
 
   if (status !== (isPi ? 'completed' : 'succeeded') || typeof videoUrl !== 'string' || !videoUrl) return;
   if (!isAllowedVideoUrl(videoUrl, env)) {
@@ -483,7 +495,9 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
 
   const wantsLastFrame = Boolean((j.params_json as { return_last_frame?: unknown } | null)?.return_last_frame);
   if (!isPi && wantsLastFrame && j.user_id && budget.hasBudget(2)) {
-    const lastFrameUrl = t?.output?.last_frame || t?.output?.last_frame_url;
+    const lastFrameUrl = Array.isArray(t?.output?.media)
+      ? t.output.media.find((m) => m && m.type === 'image' && typeof m.url === 'string')?.url
+      : undefined;
     if (typeof lastFrameUrl === 'string' && lastFrameUrl && isAllowedVideoUrl(lastFrameUrl, env)) {
       try {
         budget.take(1);

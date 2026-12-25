@@ -30,7 +30,7 @@ export interface Env {
   REQUIRE_WEBHOOK_TIMESTAMP?: string;
   USE_FAIL_ORDER_RPC?: string;
   ENABLE_MULTI_MODEL_RPC?: string; // Set "true" only AFTER running the DB migration that adds p_model/p_provider/p_params_json/p_estimated_usd/p_cost
-  ALLOW_ALL_MODELS?: string;       // Set "true" only alongside ENABLE_MULTI_MODEL_RPC="true" to unlock all 34 models
+  ALLOW_ALL_MODELS?: string;       // Set "true" only alongside ENABLE_MULTI_MODEL_RPC="true" to unlock all 34 live models
   CREDITS_PER_USD?: string;        // Required when ENABLE_MULTI_MODEL_RPC="true" (positive number, includes your margin)
   MAX_VIDEO_MB?: string;           // Optional override for max streamed MP4 size (default: 100 MB)
 }
@@ -46,7 +46,6 @@ export interface SubrequestBudget {
 export interface RawJobInput {
   model: string;
   prompt?: unknown;
-  negative_prompt?: unknown;
   duration?: unknown;
   seconds?: unknown; // backward-compatible alias for legacy POST /jobs callers
   resolution?: unknown;
@@ -64,9 +63,6 @@ export interface RawJobInput {
   keep_original_sound?: unknown;
   multi_shots?: unknown;
   multi_prompt?: unknown;
-  camera_control?: unknown;
-  character_orientation?: unknown;
-  background_source?: unknown;
   draft?: unknown;
   draft_task_id?: unknown;
   task_type?: unknown;
@@ -76,9 +72,6 @@ export interface RawJobInput {
   watermark?: unknown;
   output_format?: unknown;
   return_last_frame?: unknown;
-  prompt_optimizer?: unknown;
-  shot_type?: unknown;
-  style?: unknown;
   scenes?: unknown;
   keyframes?: unknown;
   audio_prompt?: unknown;
@@ -136,21 +129,15 @@ export interface JobRow {
 }
 
 export interface ModelCapabilities {
-  negative_prompt?: boolean;
   r2_references?: boolean;
   seed?: boolean;
-  camera_control?: boolean;
-  motion_control?: boolean;
   output_formats?: ('mp4' | 'mov')[];
   return_last_frame?: boolean;
-  prompt_optimizer?: boolean;
-  shot_type?: boolean;
   watermark?: boolean;
   enable_translation?: boolean;
   scenes?: boolean;
   keyframes?: boolean;
   audio_prompt?: boolean;
-  style?: boolean;
   multi_shots?: boolean;
   elements?: boolean;
   keep_original_sound?: boolean;

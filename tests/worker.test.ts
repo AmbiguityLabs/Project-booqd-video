@@ -845,175 +845,148 @@ test('explicit provider=beatapi 480p job without params.draft stays on BeatAPI',
 });
 
 // ---------------------------------------------------------------------------
-// 8. Upgraded provider features across families & media uploads
+// 8. Official BeatAPI doc compliance & typed R2 media uploads
 // ---------------------------------------------------------------------------
-test('GET /models exposes 35 models with capabilities metadata and excludes retired kling-2.6-motion-control', async () => {
+test('GET /models exposes exact 34 live models with capabilities and excludes retired models', async () => {
   const res = await worker.fetch(new Request('https://api.example.com/models'), makeEnv());
   assert.equal(res.status, 200);
   const body = (await res.json()) as { data: { id: string; capabilities?: Record<string, unknown> }[] };
-  assert.equal(body.data.length, 35);
-  assert.equal(body.data.some((m) => m.id === 'kling-2.6-motion-control'), false);
-
-  const motion = body.data.find((m) => m.id === 'kling-3-motion-control');
-  assert.ok(motion, 'kling-3-motion-control must be listed');
-  assert.equal(motion.capabilities?.motion_control, true);
-  assert.equal(motion.capabilities?.r2_references, true);
+  assert.equal(body.data.length, 34);
+  for (const retired of [
+    'kling-2.6-motion-control',
+    'kling-3-motion-control',
+    'happyhorse-1.0',
+    'happyhorse-1.1',
+    'magi-2-beta',
+  ]) {
+    assert.equal(body.data.some((m) => m.id === retired), false, `${retired} must be excluded`);
+  }
 
   const seedance25 = body.data.find((m) => m.id === 'seedance-2.5');
   assert.ok(seedance25);
   assert.deepEqual(seedance25.capabilities?.output_formats, ['mp4', 'mov']);
   assert.equal(seedance25.capabilities?.return_last_frame, true);
+  assert.equal(seedance25.capabilities?.r2_references, true);
+  assert.equal(seedance25.capabilities?.draft_final, true);
+
+  const klingV4 = body.data.find((m) => m.id === 'kling-v4');
+  assert.ok(klingV4);
+  assert.equal(klingV4.capabilities?.elements, true);
+  assert.equal(klingV4.capabilities?.keep_original_sound, true);
+  assert.equal(klingV4.capabilities?.r2_references, true);
 });
 
-test('kling-3-motion-control enforces orientation duration cap and resolves R2 image + video keys', async () => {
-  const adapter = getAdapter('kling-3-motion-control')!;
-  const imgKey = `inputs/${USER_A}/11111111-1111-4111-8111-222222222222.png`;
-  const vidKey = `inputs/${USER_A}/33333333-3333-4333-8333-444444444444.mp4`;
+test('official BeatAPI validation edge rules: kling-v4, seedance-2.5, veo-3.1, muse-video-2', () => {
+  const refImg = `inputs/${USER_A}/11111111-1111-4111-8111-aaaaaaaaaaaa.jpg`;
 
-  // image orientation rejects duration > 10
-  const tooLongImg = adapter.validate({
-    model: 'kling-3-motion-control',
-    character_orientation: 'image',
-    duration: 15,
-    resolution: '720p',
-    images: [imgKey],
-    reference_videos: [vidKey],
-  });
-  assert.equal(tooLongImg.ok, false);
-
-  // video orientation accepts up to 30s with optional BeatAPI controls
-  const okVideo = adapter.validate({
-    model: 'kling-3-motion-control',
-    character_orientation: 'video',
-    duration: 20,
-    resolution: '1080p',
-    images: [imgKey],
-    reference_videos: [vidKey],
-    background_source: 'video',
+  // kling-v4: keep_original_sound=false without reference_videos must be rejected
+  const klingV4 = getAdapter('kling-v4')!;
+  const kv4False = klingV4.validate({
+    model: 'kling-v4',
+    prompt: 'Street scene',
     keep_original_sound: false,
-    prompt: 'Dance smoothly',
-    negative_prompt: 'blurry, jitter',
   });
-  assert.equal(okVideo.ok, true);
-  if (!okVideo.ok) return;
-  assert.equal(okVideo.spec.provider, 'beatapi');
-  assert.equal(okVideo.spec.estimatedUsd, 3.2);
-  assert.deepEqual(okVideo.spec.inputImageKeys.sort(), [imgKey, vidKey].sort());
+  assert.equal(kv4False.ok, false);
 
-  const built = await adapter.buildRequest(
-    {
-      id: JOB_1,
-      model: 'kling-3-motion-control',
-      provider: 'beatapi',
-      prompt: okVideo.spec.prompt,
-      seconds: okVideo.spec.seconds,
-      resolution: okVideo.spec.resolution,
-      params_json: okVideo.spec.params,
-      created_at: '2026-12-24T12:00:00.000Z',
-    },
-    { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://signed.example.com/${k}` },
-    makeEnv(),
-  );
-  assert.equal(built.provider, 'beatapi');
-  assert.equal(built.body.character_orientation, 'video');
-  assert.equal(built.body.background_source, 'video');
-  assert.equal(built.body.keep_original_sound, false);
-  assert.equal(built.body.negative_prompt, 'blurry, jitter');
-  assert.deepEqual(built.body.images, [`https://signed.example.com/${imgKey}`]);
-  assert.deepEqual(built.body.reference_videos, [`https://signed.example.com/${vidKey}`]);
-});
-
-test('kling-v4.5-preview blocks negative_prompt on PiAPI 480p and forwards it on BeatAPI routes', async () => {
-  const kling = getAdapter('kling-v4.5-preview')!;
-
-  const piRejected = kling.validate({
-    model: 'kling-v4.5-preview',
-    prompt: 'A cat walking',
-    duration: 5,
+  // seedance-2.5: draft=true cannot use task_type edit or extend
+  const seedance25 = getAdapter('seedance-2.5')!;
+  const s25EditDraft = seedance25.validate({
+    model: 'seedance-2.5',
+    prompt: 'Edit clip',
     resolution: '480p',
-    negative_prompt: 'watermark, blur',
+    draft: true,
+    task_type: 'edit',
+    reference_videos: ['https://example.com/in.mp4'],
   });
-  assert.equal(piRejected.ok, false);
+  assert.equal(s25EditDraft.ok, false);
 
-  for (const tc of [
-    { name: 'beatapi 480p draft', resolution: '480p', draft: true },
-    { name: 'beatapi 1080p', resolution: '1080p', draft: false },
-  ]) {
-    const ok = kling.validate({
-      model: 'kling-v4.5-preview',
-      prompt: 'A cat walking',
-      duration: 5,
-      resolution: tc.resolution,
-      ...(tc.draft ? { draft: true } : {}),
-      negative_prompt: 'watermark, blur',
-    });
-    assert.equal(ok.ok, true, tc.name);
-    if (!ok.ok) continue;
-    assert.equal(ok.spec.provider, 'beatapi', tc.name);
-    const built = await kling.buildRequest(
-      {
-        id: JOB_1,
-        model: 'kling-v4.5-preview',
-        provider: 'beatapi',
-        prompt: ok.spec.prompt,
-        seconds: ok.spec.seconds,
-        resolution: ok.spec.resolution,
-        aspect_ratio: ok.spec.aspectRatio,
-        generate_audio: ok.spec.generateAudio,
-        params_json: ok.spec.params,
-        created_at: '2026-12-24T12:00:00.000Z',
-      },
-      { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://signed.example.com/${k}` },
-      makeEnv(),
-    );
-    assert.equal(built.body.negative_prompt, 'watermark, blur', tc.name);
-  }
+  const s25RefDraft = seedance25.validate({
+    model: 'seedance-2.5',
+    prompt: 'Ref clip',
+    resolution: '480p',
+    draft: true,
+    task_type: 'reference',
+    reference_images: [refImg],
+  });
+  assert.equal(s25RefDraft.ok, true);
+
+  // veo-3.1: aspect_ratio="auto" is forbidden with reference_images
+  const veo = getAdapter('veo-3.1')!;
+  const veoAutoRef = veo.validate({
+    model: 'veo-3.1',
+    prompt: 'Forest light',
+    aspect_ratio: 'auto',
+    reference_images: [refImg],
+  });
+  assert.equal(veoAutoRef.ok, false);
+
+  const veoOkRef = veo.validate({
+    model: 'veo-3.1',
+    prompt: 'Forest light',
+    aspect_ratio: '16:9',
+    reference_images: [refImg],
+    enable_translation: true,
+    watermark: 'Studio',
+  });
+  assert.equal(veoOkRef.ok, true);
+
+  // muse-video-2: keyframes[].timestamp must be <= duration
+  const muse = getAdapter('muse-video-2')!;
+  const museBadKf = muse.validate({
+    model: 'muse-video-2',
+    prompt: 'Timeline clip',
+    duration: 8,
+    keyframes: [{ timestamp: 10, prompt: 'Past end' }],
+  });
+  assert.equal(museBadKf.ok, false);
+
+  const museOkKf = muse.validate({
+    model: 'muse-video-2',
+    prompt: 'Timeline clip',
+    duration: 8,
+    keyframes: [{ timestamp: 8, prompt: 'At end' }],
+  });
+  assert.equal(museOkKf.ok, true);
 });
 
-test('kling-v3 validates and forwards camera_control', async () => {
-  const klingV3 = getAdapter('kling-v3')!;
+test('draft_task_id rejects drafts older than 7 days', async () => {
+  const env = makeEnv();
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString();
 
-  const badType = klingV3.validate({
-    model: 'kling-v3',
-    prompt: 'Mountain flyover',
-    camera_control: { type: 'orbit_invalid' },
-  });
-  assert.equal(badType.ok, false);
-
-  const badAxis = klingV3.validate({
-    model: 'kling-v3',
-    prompt: 'Mountain flyover',
-    camera_control: { type: 'simple', config: { zoom: 15 } },
-  });
-  assert.equal(badAxis.ok, false);
-
-  const ok = klingV3.validate({
-    model: 'kling-v3',
-    prompt: 'Mountain flyover',
-    resolution: '1080p',
-    camera_control: { type: 'simple', config: { pan: -4, zoom: 6 } },
-    negative_prompt: 'fog',
-  });
-  assert.equal(ok.ok, true);
-  if (!ok.ok) return;
-
-  const built = await klingV3.buildRequest(
-    {
-      id: JOB_1,
-      model: 'kling-v3',
-      provider: 'beatapi',
-      prompt: ok.spec.prompt,
-      seconds: ok.spec.seconds,
-      resolution: ok.spec.resolution,
-      aspect_ratio: ok.spec.aspectRatio,
-      params_json: ok.spec.params,
-      created_at: '2026-12-24T12:00:00.000Z',
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      if (call.url.includes('provider_task_id=eq.')) {
+        return jsonRes([
+          {
+            id: JOB_1,
+            seconds: 5,
+            status: 'done',
+            model: 'kling-v4.5-preview',
+            params_json: { draft: true },
+            created_at: eightDaysAgo,
+          },
+        ]);
+      }
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
     },
-    { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://signed.example.com/${k}` },
-    makeEnv(),
+    async (calls) => {
+      const res = await worker.fetch(
+        postJobReq({
+          key: 'idem_draft_expired_1',
+          model: 'kling-v4.5-preview',
+          draft_task_id: DRAFT_TASK_ID,
+          resolution: '1080p',
+        }),
+        env,
+      );
+      assert.equal(res.status, 400);
+      assert.equal(((await res.json()) as { error: string }).error, 'invalid_draft');
+      assert.equal(calls.some((c) => c.url.includes('api.beatapi.io')), false);
+    },
   );
-  assert.deepEqual(built.body.camera_control, { type: 'simple', config: { pan: -4, zoom: 6 } });
-  assert.equal(built.body.negative_prompt, 'fog');
 });
 
 test('POST /uploads and GET /inputs/:uid/:file handle image, video, and audio with byte-range 206', async () => {
@@ -1062,7 +1035,7 @@ test('POST /uploads and GET /inputs/:uid/:file handle image, video, and audio wi
   );
 });
 
-test('seedance-2.5 MOV output and return_last_frame save video/quicktime + last frame image in R2', async () => {
+test('seedance-2.5 MOV output and return_last_frame parse official output.media[] items', async () => {
   const env = makeEnv();
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
   const movBytes = new Uint8Array([0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20]);
@@ -1091,7 +1064,10 @@ test('seedance-2.5 MOV output and return_last_frame save video/quicktime + last 
             status: 'succeeded',
             output: {
               url: 'https://cdn.beatapi.io/out/clip.mov',
-              last_frame_url: 'https://cdn.beatapi.io/out/last.png',
+              media: [
+                { type: 'video', url: 'https://cdn.beatapi.io/out/clip.mov', mime_type: 'video/quicktime' },
+                { type: 'image', url: 'https://cdn.beatapi.io/out/last.png', mime_type: 'image/png' },
+              ],
             },
           },
         });
@@ -1163,7 +1139,7 @@ test('seedance-2.5 MOV output and return_last_frame save video/quicktime + last 
   );
 });
 
-test('other model families accept and forward new provider features and R2 reference keys', async () => {
+test('all families resolve R2 reference keys into signed URLs and omit undocumented fields', async () => {
   const refImg = `inputs/${USER_A}/11111111-1111-4111-8111-aaaaaaaaaaaa.jpg`;
   const refVid = `inputs/${USER_A}/22222222-2222-4222-8222-bbbbbbbbbbbb.mp4`;
   const refAud = `inputs/${USER_A}/33333333-3333-4333-8333-cccccccccccc.mp3`;
@@ -1174,11 +1150,12 @@ test('other model families accept and forward new provider features and R2 refer
         model: 'veo-3.1',
         prompt: 'Forest light',
         resolution: '720p',
+        aspect_ratio: '16:9',
         reference_images: [refImg],
-        negative_prompt: 'blur',
-        seed: 42,
+        enable_translation: false,
+        watermark: 'MyApp',
       },
-      expectBody: { negative_prompt: 'blur', seed: 42, reference_images: [`https://s/${refImg}`] },
+      expectBody: { reference_images: [`https://s/${refImg}`], enable_translation: false, watermark: 'MyApp' },
       expectR2: [refImg],
     },
     {
@@ -1188,12 +1165,8 @@ test('other model families accept and forward new provider features and R2 refer
         duration: 5,
         reference_images: [refImg],
         reference_videos: [refVid],
-        negative_prompt: 'flicker',
-        seed: 7,
       },
       expectBody: {
-        negative_prompt: 'flicker',
-        seed: 7,
         reference_images: [`https://s/${refImg}`],
         reference_videos: [`https://s/${refVid}`],
       },
@@ -1205,27 +1178,29 @@ test('other model families accept and forward new provider features and R2 refer
         prompt: 'Calm lake',
         duration: 6,
         reference_audios: [refAud],
-        negative_prompt: 'shake',
-        prompt_optimizer: true,
       },
-      expectBody: {
-        negative_prompt: 'shake',
-        prompt_optimizer: true,
-        reference_audios: [`https://s/${refAud}`],
-      },
+      expectBody: { reference_audios: [`https://s/${refAud}`] },
       expectR2: [refAud],
+    },
+    {
+      input: {
+        model: 'minimax-h3-max',
+        prompt: 'Mountain ridge',
+        duration: 5,
+        seed: 42,
+      },
+      expectBody: { seed: 42 },
+      expectR2: [],
     },
     {
       input: {
         model: 'wan-3.0',
         prompt: 'Ocean cliff',
         duration: 5,
-        shot_type: 'multi',
-        watermark: false,
-        negative_prompt: 'text',
+        reference_videos: [refVid],
       },
-      expectBody: { shot_type: 'multi', watermark: false, negative_prompt: 'text' },
-      expectR2: [],
+      expectBody: { reference_videos: [`https://s/${refVid}`] },
+      expectR2: [refVid],
     },
     {
       input: {
@@ -1233,16 +1208,8 @@ test('other model families accept and forward new provider features and R2 refer
         prompt: 'Anime rooftop',
         duration: 5,
         reference_images: [refImg],
-        style: 'anime',
-        seed: 123,
-        negative_prompt: 'lowres',
       },
-      expectBody: {
-        style: 'anime',
-        seed: 123,
-        negative_prompt: 'lowres',
-        reference_images: [`https://s/${refImg}`],
-      },
+      expectBody: { reference_images: [`https://s/${refImg}`] },
       expectR2: [refImg],
     },
     {
@@ -1251,9 +1218,9 @@ test('other model families accept and forward new provider features and R2 refer
         prompt: 'Desert wind',
         duration: 6,
         reference_audios: [refAud],
-        negative_prompt: 'artifacts',
+        audio_prompt: 'Soft wind blowing',
       },
-      expectBody: { negative_prompt: 'artifacts', reference_audios: [`https://s/${refAud}`] },
+      expectBody: { reference_audios: [`https://s/${refAud}`], audio_prompt: 'Soft wind blowing' },
       expectR2: [refAud],
     },
   ];
@@ -1285,6 +1252,9 @@ test('other model families accept and forward new provider features and R2 refer
     );
     for (const [k, v] of Object.entries(tc.expectBody)) {
       assert.deepEqual(built.body[k], v, `${id} body.${k}`);
+    }
+    for (const forbidden of ['negative_prompt', 'camera_control', 'prompt_optimizer', 'shot_type', 'style']) {
+      assert.equal(forbidden in built.body, false, `${id} must not send undocumented ${forbidden}`);
     }
   }
 });

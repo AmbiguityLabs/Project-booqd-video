@@ -10,21 +10,6 @@ export function readPrompt(input: RawJobInput, maxLen = 5000): string | null {
   return trimmed.length >= 1 && trimmed.length <= maxLen ? trimmed : null;
 }
 
-export function readNegativePrompt(
-  input: RawJobInput,
-  maxLen = 2500,
-): { ok: true; value: string | undefined } | { ok: false; message: string } {
-  if (input.negative_prompt === undefined) return { ok: true, value: undefined };
-  if (typeof input.negative_prompt !== 'string') {
-    return { ok: false, message: 'negative_prompt must be a string' };
-  }
-  const trimmed = input.negative_prompt.trim();
-  if (!trimmed || trimmed.length > maxLen) {
-    return { ok: false, message: `negative_prompt must be 1-${maxLen} characters` };
-  }
-  return { ok: true, value: trimmed };
-}
-
 export function readSeconds(input: RawJobInput, fallback = 5): number | null {
   const raw = input.duration !== undefined ? input.duration : input.seconds;
   if (raw === undefined) return fallback;

@@ -22,10 +22,10 @@ This document covers **every route, header, field, enum, limit, pricing formula,
 - **UUID format (`STRICT_UUID_RE`):** `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` (case-insensitive).
 - **Idempotency key (`IDEMPOTENCY_KEY_RE`):** `^[A-Za-z0-9_-]{8,64}$` (8–64 chars, letters/digits/`_`/`-`).
 - **BeatAPI task ID (`BEATAPI_TASK_ID_RE`):** `^task_[0-9A-Za-z]{32}$`.
-- **R2 input key (`INPUT_KEY_RE`):** `^inputs/<user-uuid>/<file-uuid>.(jpg|png|webp)$`.
-- **Public URL validation (`isPublicHttpsUrl`):** All `reference_images`, `reference_videos`, `reference_audios`, `elements[].*`, and external `images` URLs **must** be `https://`, contain no username/password, and must not resolve to private/loopback/internal hosts (`localhost`, `0.0.0.0`, `::`, `::1`, `*.localhost`, `*.internal`, `*.local`, `metadata.google.internal`, `127.*`, `10.*`, `169.254.*`, `192.168.*`, `172.16–31.*`, `fc*`, `fd*`, `fe80*`).
-- **Upload image limit:** `10 MB` (`10,485,760` bytes). Express raw body parser limit is `12 MB`.
-- **Generated video limit:** `25 MB` (`Content-Length` known) or `15 MB` (chunked/unknown `Content-Length`).
+- **R2 input key (`INPUT_KEY_RE`):** `^inputs/<user-uuid>/<file-uuid>.(jpg|png|webp|mp4|mov|webm|mp3|wav|ogg|m4a)$`.
+- **Public URL validation (`isPublicHttpsUrl`):** External URLs passed in `images`, `reference_images`, `reference_videos`, `reference_audios`, and `elements[].*` **must** be `https://`, contain no username/password, and must not resolve to private/loopback/internal hosts (`localhost`, `0.0.0.0`, `::`, `::1`, `*.localhost`, `*.internal`, `*.local`, `metadata.google.internal`, `127.*`, `10.*`, `169.254.*`, `192.168.*`, `172.16–31.*`, `fc*`, `fd*`, `fe80*`). User-owned typed R2 keys (`inputs/<uid>/<uuid>.<ext>`) are also accepted and signed automatically at send time.
+- **Upload media limits:** Image `10 MB` (`jpg|png|webp`), Video `25 MB` (`mp4|mov|webm`), Audio `15 MB` (`mp3|wav|ogg|m4a`). Express raw body parser limit is `28 MB`.
+- **Generated video limit:** `100 MB` (`Content-Length` known, overridable via `MAX_VIDEO_MB` between `10` and `500`) or `32 MB` (chunked/unknown `Content-Length`).
 - **Signed input frame URL TTL:** `24 hours` (`86,400` seconds), deterministically signed from `job.created_at` so retries reuse the exact same URL.
 - **Top-up limits:** Integer BDT `50` to `50,000` only. Supported MFS: `BKASH`, `NAGAD`, `ROCKET`.
 
@@ -121,11 +121,17 @@ Returns all **34 live video models** registered in `worker/core/registry.ts`.
       "id": "kling-v4.5-preview",
       "family": "kling",
       "name": "Kling 4.5 Preview",
+      "enabled": true,
       "providers": ["beatapi", "piapi"],
       "default_provider": "beatapi",
       "input_modes": ["text", "image", "frames", "draft_final"],
       "requires_topup": true,
-      "pricing_note": "BeatAPI: $0.049/s (480p draft), $0.1576/s (1080p). PiAPI: $0.0333/s (480p std)."
+      "pricing_note": "BeatAPI: $0.049/s (480p draft), $0.1576/s (1080p). PiAPI: $0.0333/s (480p std).",
+      "capabilities": {
+        "max_images": 2,
+        "draft": true,
+        "audio_toggle": true
+      }
     }
   ]
 }
@@ -134,17 +140,17 @@ Returns all **34 live video models** registered in `worker/core/registry.ts`.
 ---
 
 ### 4.2 `POST /uploads`
-Uploads an input frame image to R2 (`inputs/<uid>/<uuid>.<ext>`).
+Uploads an input image, reference video, or reference audio file to R2 (`inputs/<uid>/<uuid>.<ext>`).
 
 - **Auth:** Supabase Bearer JWT.
 - **Accepted Content-Types:**
   1. `multipart/form-data` with field name **`file`**
-  2. Raw binary image body (any other `Content-Type`)
+  2. Raw binary media body (any other `Content-Type`)
 - **Format detection:** Verified by **magic bytes** (not filename or MIME header):
-  - JPEG (`FF D8 FF`) → `.jpg` (`image/jpeg`)
-  - PNG (`89 50 4E 47 0D 0A 1A 0A`) → `.png` (`image/png`)
-  - WebP (`RIFF....WEBP`) → `.webp` (`image/webp`)
-- **Size limit:** `1` byte to `10 MB` (multipart `Content-Length` rejected above `10 MB + 64 KB`).
+  - **Images (`kind: "image"`, max `10 MB`):** JPEG (`FF D8 FF` → `.jpg`, `image/jpeg`), PNG (`89 50 4E 47 0D 0A 1A 0A` → `.png`, `image/png`), WebP (`RIFF....WEBP` → `.webp`, `image/webp`)
+  - **Videos (`kind: "video"`, max `25 MB`):** MP4 (`ftyp` → `.mp4`, `video/mp4`), QuickTime MOV (`ftypqt  ` → `.mov`, `video/quicktime`), WebM (`1A 45 DF A3` → `.webm`, `video/webm`)
+  - **Audio (`kind: "audio"`, max `15 MB`):** MP3 (`ID3` or MPEG sync → `.mp3`, `audio/mpeg`), WAV (`RIFF....WAVE` → `.wav`, `audio/wav`), OGG (`OggS` → `.ogg`, `audio/ogg`), M4A (`ftypm4a`/`ftypm4b` → `.m4a`, `audio/mp4`)
+- **Size limits:** `1` byte up to the per-kind cap above (multipart `Content-Length` rejected above `25 MB + 128 KB`).
 
 **Response `200 OK`:**
 ```json
@@ -152,23 +158,25 @@ Uploads an input frame image to R2 (`inputs/<uid>/<uuid>.<ext>`).
   "key": "inputs/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222.png",
   "url": "https://video.boooqd.com/inputs/1111.../2222....png?exp=1766680000&sig=<64-hex>",
   "mime": "image/png",
+  "kind": "image",
   "size": 482910
 }
 ```
-> Pass **`key`** in `images`, `start_image_key`, or `end_image_key` when calling `POST /jobs`. (Using `key` instead of `url` keeps ownership verified and lets the Worker re-sign deterministically on retry.)
+> Pass **`key`** in `images`, `start_image_key`, `end_image_key`, `reference_images`, `reference_videos`, `reference_audios`, or `elements[]` when calling `POST /jobs`. (Using `key` keeps ownership verified and lets the Worker re-sign deterministically on retry.)
 
-**Errors:** `401 login`, `400 missing_file`, `400 empty_file`, `400 unsupported_image_type`, `413 image_too_large`.
+**Errors:** `401 login`, `400 missing_file`, `400 empty_file`, `400 unsupported_media_type`, `413 image_too_large` (images > 10 MB), `413 media_too_large` (video > 25 MB, audio > 15 MB, or oversized request).
 
 ---
 
 ### 4.3 `GET /inputs/:userId/:file` and `HEAD /inputs/:userId/:file`
-Serves an uploaded input image to upstream providers (BeatAPI / PiAPI) using a short-lived HMAC signature.
+Serves an uploaded input image, video, or audio file to upstream providers (BeatAPI / PiAPI) using a short-lived HMAC signature.
 
 - **Query parameters:**
   - `exp` *(required)*: Unix timestamp in seconds (`^\d+$`, must be `>= current_time`).
   - `sig` *(required)*: 64-char hex HMAC-SHA256 over `"frame-url:v1:inputs/<uid>/<file>:<exp>"` signed with `INPUT_SIGNING_SECRET` (fallback: `VT_WEBHOOK_SECRET`).
-- **Response `200 OK`:** Raw image bytes with `Content-Type`, `Content-Length`, `Cache-Control: private, max-age=3600`, `X-Content-Type-Options: nosniff`.
-- **Errors:** `403 expired`, `403 forbidden`, `404 not_found`.
+- **Byte-range support:** Single `Range: bytes=...` requests return `206 Partial Content` (or `416 Range Not Satisfiable` with `Content-Range: bytes */<total>`).
+- **Response `200 OK`:** Raw media bytes with typed `Content-Type`, `Content-Length`, `Accept-Ranges: bytes`, `Cache-Control: private, max-age=3600`, `X-Content-Type-Options: nosniff`.
+- **Errors:** `403 expired`, `403 forbidden`, `404 not_found`, `416`.
 
 ---
 
@@ -189,26 +197,26 @@ Validates inputs, deducts/holds balance via Supabase `create_job`, creates a `qu
 | `duration` | `integer` | No | Seconds. Alias: **`seconds`** (`duration` takes precedence if both sent). Range & default depend on model. Forbidden on `veo-3.1`. |
 | `resolution` | `string` | No | Model-dependent enum (`480p`, `720p`, `768p`, `1080p`, `2K`, `4K`, or `std`/`pro` on `kling-v3`). |
 | `aspect_ratio` | `string` | No | Model-dependent enum. **Forbidden** on `minimax-h3-max`, `minimax-h3-max-turbo`, and when `images` are sent on `kling-v4`, `kling-v4-flash`, `magi-2`. |
-| `images` | `string[]` | No | Array of R2 keys (`inputs/<uid>/<file>`) **owned by this user and existing in R2**, or public `https://` URLs. Cannot be combined with `reference_*` (or `elements` on `kling-v4`). |
+| `images` | `string[]` | No | Array of user-owned image R2 keys (`inputs/<uid>/<file>.(jpg\|png\|webp)`) existing in R2, or public `https://` URLs. Cannot be combined with `reference_*` (or `elements` on `kling-v4`). |
 | `start_image_key` | `string` | No | Legacy alias for 1st frame R2 key (ignored if `images` is provided). |
 | `end_image_key` | `string` | No | Legacy alias for 2nd frame R2 key. **Requires** `start_image_key`. |
-| `reference_images` | `string[]` | No | Public `https://` URLs only (cannot be R2 keys). Limits vary by model. |
-| `reference_videos` | `string[]` | No | Public `https://` URLs only. Limits vary by model. |
-| `reference_audios` | `string[]` | No | Public `https://` URLs only. Limits vary by model. |
-| `reference_video_seconds` | `number` | No | Used for `estimated_usd` calculation on v2v surcharge models (defaults to `8` when omitted). |
+| `reference_images` | `string[]` | No | Public `https://` URLs or user-owned image R2 keys (signed at send time). Limits vary by model. |
+| `reference_videos` | `string[]` | No | Public `https://` URLs or user-owned video R2 keys (`mp4\|mov\|webm`). Limits vary by model. |
+| `reference_audios` | `string[]` | No | Public `https://` URLs or user-owned audio R2 keys (`mp3\|wav\|ogg\|m4a`). Limits vary by model. |
+| `reference_video_seconds` | `number` | No | **Ignored for billing estimates** (adapters enforce conservative max-duration caps for anti-spoofing). |
 | `generate_audio` | `boolean` | No | Audio toggle on supported models. Alias on `kling-v3`: `sound`. |
 | `seed` | `integer` | No | Only on models supporting seeds (see Section 7). |
 | `task_type` | `string` | No | `"auto" \| "reference" \| "edit" \| "extend"` on supported models. |
-| `draft` | `boolean` | No | Only `kling-v4.5-preview` and `seedance-2.5` (requires `resolution: "480p"`). |
-| `draft_task_id` | `string` | No | Only `kling-v4.5-preview` and `seedance-2.5` (matches `^task_[0-9A-Za-z]{32}$`). |
-| `elements` | `object[]` | No | Only `kling-v4` and `kling-v3` (different schemas — see Section 7.1). |
+| `draft` | `boolean` | No | Only `kling-v4.5-preview` and `seedance-2.5` (requires `resolution: "480p"`). On `seedance-2.5`, `draft: true` forbids `task_type: "edit" \| "extend"`. |
+| `draft_task_id` | `string` | No | Only `kling-v4.5-preview` and `seedance-2.5` (matches `^task_[0-9A-Za-z]{32}$`). Must reference a completed draft owned by the same user and model, created within **7 days**. |
+| `elements` | `object[]` | No | Only `kling-v4` and `kling-v3` (different schemas — see Section 7.1). Element URL arrays accept public `https://` URLs or user-owned typed R2 keys. |
 | `multi_shots` / `multi_prompt` | `boolean` / `object[]` | No | Only `kling-v3`. |
-| `keep_original_sound` | `boolean` | No | Only `kling-v4` (requires `reference_videos`). |
+| `keep_original_sound` | `boolean` | No | Only `kling-v4` (requires `reference_videos` — rejected even when `false` if no `reference_videos`). |
 | `quality` / `enable_translation` / `watermark` | `string` / `boolean` / `string` | No | Only `veo-3.1`. |
-| `return_last_frame` / `output_format` | `boolean` / `"mp4" \| "mov"` | No | Only supported `seedance-*` models. |
+| `return_last_frame` / `output_format` | `boolean` / `"mp4" \| "mov"` | No | Only supported `seedance-*` models (`output_format` on `seedance-2.5` and `seedance-2.5-flash` only). |
 | `scenes` / `keyframes` / `audio_prompt` | `object[]` / `object[]` / `string` | No | Only `muse-video-2`. |
 
-> **Important Note on `reference_*` URLs:** `validateUrlArray` enforces `isPublicHttpsUrl`. If you want to pass a user-uploaded frame as a reference URL, upload via `POST /uploads` first and pass its returned signed `url` (ensure `API_BASE_URL` is a public HTTPS origin, not `localhost`).
+> **R2 Keys & Legacy Columns:** `p_start_image_key` / `p_end_image_key` passed to `create_job` store **image** R2 keys only (never video/audio keys). Video/audio keys are resolved and HMAC-signed from `params_json` at send time.
 
 **Response `200 OK`:**
 ```json
@@ -216,11 +224,13 @@ Validates inputs, deducts/holds balance via Supabase `create_job`, creates a `qu
   "id": "33333333-3333-3333-3333-333333333333",
   "model": "kling-v4.5-preview",
   "provider": "beatapi",
-  "estimated_usd": 0.788
+  "estimated_usd": 0.788,
+  "cost": 100
 }
 ```
+> `cost` is included when `ENABLE_MULTI_MODEL_RPC === "true"` (computed as `ceil(estimated_usd * CREDITS_PER_USD)`).
 
-**Errors:** `401 login`, `429 rate_limited`, `400 input`, `400 unsupported_model`, `400 invalid_image_key`, `400 image_not_found`, `400 no_balance`, `400 key_reused`, `500 server`.
+**Errors:** `401 login`, `429 rate_limited`, `400 input`, `400 unsupported_model`, `403 model_disabled`, `400 invalid_draft`, `400 invalid_image_key`, `400 image_not_found`, `400 no_balance`, `400 key_reused`, `400 invalid_cost`, `500 pricing_config`, `500 provider_config`, `500 server`.
 
 ---
 
@@ -234,10 +244,15 @@ Returns job status for the authenticated owner (`:id` must match `STRICT_UUID_RE
   "status": "done",
   "video_key": "11111111-1111-1111-1111-111111111111/33333333-3333-3333-3333-333333333333.mp4",
   "cost": 100,
-  "review": false
+  "review": false,
+  "model": "seedance-2.5",
+  "provider": "beatapi",
+  "draft_task_id": null,
+  "last_frame_key": "inputs/11111111-1111-1111-1111-111111111111/33333333-3333-3333-3333-333333333333.jpg"
 }
 ```
 - `review: true` means `review_reason` is non-null in the database (internal reason string is intentionally hidden from end users).
+- When `ENABLE_MULTI_MODEL_RPC === "true"`, the response also includes `model`, `provider`, `draft_task_id` (populated only when the job is a completed draft), and `last_frame_key` (only when `return_last_frame: true` was requested; populated once saved from BeatAPI `output.media[]`).
 - **Possible `status` values:** `queued`, `sending`, `running`, `done`, `failed` *(exact labels depend on your Supabase RPCs).*
 
 **Errors:** `400 invalid_id`, `401 login`, `404 not_found`.
@@ -245,13 +260,13 @@ Returns job status for the authenticated owner (`:id` must match `STRICT_UUID_RE
 ---
 
 ### 4.6 `GET /videos/:id` and `HEAD /videos/:id`
-Streams the finished MP4 from R2 for the authenticated owner.
+Streams the finished MP4 (or MOV when `output_format: "mov"` was requested) from R2 for the authenticated owner.
 
 - Requires `job.status === "done"` and `job.video_key` starting with `<uid>/`.
 - Supports **single byte-range** requests (`Range: bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
   - Returns **`206 Partial Content`** with `Content-Range: bytes <start>-<end>/<total>`.
   - Returns **`416 Range Not Satisfiable`** with `Content-Range: bytes */<total>` for invalid ranges.
-- **Response Headers:** `Content-Type: video/mp4`, `Cache-Control: private, no-store`, `Accept-Ranges: bytes`, `Content-Disposition: inline; filename="video.mp4"`, `X-Content-Type-Options: nosniff`, `Content-Length`.
+- **Response Headers:** `Content-Type: video/mp4` (or `video/quicktime` for `.mov`), `Cache-Control: private, no-store`, `Accept-Ranges: bytes`, `Content-Disposition: inline; filename="video.mp4"` (or `"video.mov"`), `X-Content-Type-Options: nosniff`, `Content-Length`.
 
 **Errors:** `400 invalid_id`, `401 login`, `404 not_found`, `404 not_ready`, `416`.
 
@@ -324,23 +339,27 @@ Every error response uses JSON: `{ "error": "<code>" }` (and validation errors o
 |---|---|---|---|
 | `400` | `input` | `POST /jobs` | Validation failed — read `message` for the exact field/rule. |
 | `400` | `unsupported_model` | `POST /jobs` | Unknown `model` ID. |
+| `400` | `invalid_draft` | `POST /jobs` | `draft_task_id` is not a completed draft owned by the same user/model, or is older than 7 days. |
 | `400` | `invalid_image_key` | `POST /jobs` | R2 key does not belong to the authenticated user. |
 | `400` | `image_not_found` | `POST /jobs` | R2 key does not exist in `VIDEOS` bucket. |
 | `400` | `no_balance` | `POST /jobs` | Insufficient user credit balance (`create_job` RPC). |
 | `400` | `key_reused` | `POST /jobs` | Idempotency `key` was already used (`create_job` RPC). |
+| `400` | `invalid_cost` | `POST /jobs` | Invalid credit cost rejected by `create_job` RPC. |
 | `400` | `invalid_id` | `GET /jobs/:id`, `/videos/:id` | `:id` is not a valid UUID. |
-| `400` | `missing_file` / `empty_file` / `unsupported_image_type` | `POST /uploads` | Missing, empty, or non-JPG/PNG/WebP image. |
+| `400` | `missing_file` / `empty_file` / `unsupported_media_type` | `POST /uploads` | Missing, empty, or unsupported image/video/audio format. |
 | `400` | `amount` | `POST /topup` | Not an integer between `50` and `50000`. |
 | `400` | `invalid_json` / `invalid_payload` / `invalid_fields` | `POST /webhook/verifytaka` | Malformed webhook body or invalid order/trx/amount. |
 | `401` | `login` | Auth routes | Missing, malformed, or invalid Supabase JWT. |
 | `401` | `signature` / `missing_timestamp` / `stale_timestamp` | `POST /webhook/verifytaka` | Webhook HMAC or timestamp check failed. |
 | `401` | `unauthorized` | `/api/admin/deploy*` | Missing or invalid `DEPLOY_ADMIN_KEY`. |
-| `403` | `expired` / `forbidden` | `GET /inputs/:uid/:file` | Signed frame URL expired or HMAC mismatch. |
+| `403` | `model_disabled` | `POST /jobs` | Model requires `ENABLE_MULTI_MODEL_RPC=true` & `ALLOW_ALL_MODELS=true`. |
+| `403` | `expired` / `forbidden` | `GET /inputs/:uid/:file` | Signed media URL expired or HMAC mismatch. |
 | `404` | `not_found` | Any | Unknown route, missing job, or missing input file. |
 | `404` | `not_ready` | `GET /videos/:id` | Job not `done` or video missing in R2. |
-| `413` | `image_too_large` | `POST /uploads` | Image exceeds `10 MB`. |
-| `416` | *(empty body)* | `GET /videos/:id` | Invalid byte `Range` header. |
+| `413` | `image_too_large` / `media_too_large` | `POST /uploads` | Image > `10 MB`, video > `25 MB`, audio > `15 MB`, or request exceeds cap. |
+| `416` | *(empty body)* | `GET /inputs/:uid/:file`, `/videos/:id` | Invalid byte `Range` header. |
 | `429` | `rate_limited` | `POST /jobs`, `POST /topup` | Per-user RPC rate limit exceeded. |
+| `500` | `pricing_config` / `provider_config` | `POST /jobs` | Missing/invalid `CREDITS_PER_USD`, `PIAPI_KEY`, or `BEATAPI_KEY`. |
 | `500` | `server` | Any | Unhandled runtime error (check Worker logs). |
 | `500` | `settle_failed` | `POST /webhook/verifytaka` | `settle_order` RPC threw (saved to `payment_reviews`). |
 | `502` | `checkout` | `POST /topup` | VerifyTaka request failed or returned invalid URL. |
@@ -379,12 +398,15 @@ Cron scheduled() → poll()  [max 38 subrequests per run]
    │        - HTTP 3xx redirect ──► review_reason="provider_redirect"
    │        - Non-video/octet-stream Content-Type ──► review_reason="invalid_media_type"
    │        - Size > limit / empty ──► review_reason="media_too_large"
-   │        - Success ──► stream to R2 (<uid>/<job-id>.mp4) ──► finish_job RPC (status="done")
-   ├─ sending + 1080p + 2m..23m old ──► retry 1 job with sendJob(retry=true) (safe via Idempotency-Key)
-   └─ queued > 2m old ──► dispatch 1 job with sendJob(retry=false)
+   │        - Success ──► stream to R2 (<uid>/<job-id>.mp4 or .mov)
+   │                    ──► if return_last_frame & BeatAPI output.media[] has type:"image", save to inputs/<uid>/<job-id>.(jpg|png|webp)
+   │                    ──► finish_job RPC (status="done")
+   ├─ sending + BeatAPI-only (provider=eq.beatapi when ENABLE_MULTI_MODEL_RPC=true; else resolution=eq.1080p) + 2m..23m old
+   │    ──► retry 1 job with sendJob(retry=true) (safe via Idempotency-Key; never retries PiAPI)
+   └─ queued > 2m old ──► dispatch 1 job with sendJob(retry=false) (reloads model,provider,params_json when ENABLE_MULTI_MODEL_RPC=true)
 ```
 
-- **Allowed video download hosts (default):** `.piapi.ai`, `.beatapi.io`, `.klingai.com`, `.cloudfront.net`, `.amazonaws.com`, `.r2.cloudflarestorage.com`, `.storage.googleapis.com` (overridable via `ALLOWED_VIDEO_HOSTS`).
+- **Allowed video/last-frame download hosts (default):** `.piapi.ai`, `.theapi.app`, `.beatapi.io`, `.klingai.com`, `.cloudfront.net`, `.amazonaws.com`, `.r2.cloudflarestorage.com`, `.storage.googleapis.com` (overridable via `ALLOWED_VIDEO_HOSTS`).
 - **User cancellation:** There is **no** `POST /jobs/:id/cancel` or `DELETE /jobs/:id` endpoint. Once submitted, jobs run to completion even if the user closes the tab. If the **provider** returns `cancelled`/`canceled`, the worker calls `fail_job`.
 
 ---
@@ -393,7 +415,9 @@ Cron scheduled() → poll()  [max 38 subrequests per run]
 
 > All `estimated_usd` values come directly from each adapter's live BeatAPI/PiAPI pricing formula (rounded to 4 decimals). Multiply or convert to your app's own credit currency in your database/UI.
 >
-> **Omitted models:** `kling-2.6-motion-control` and `kling-3-motion-control` are intentionally excluded because BeatAPI returns `503 processing_unavailable`.
+> **Retired models excluded (`410 model_retired`):** `kling-2.6-motion-control`, `kling-3-motion-control`, `happyhorse-1.0`, `happyhorse-1.1`, and `magi-2-beta` are intentionally excluded per BeatAPI's live official documentation.
+>
+> **Strict BeatAPI doc parity:** Undocumented parameters (`negative_prompt`, `camera_control`, `prompt_optimizer`, `shot_type`, `style`, and `seed` on Veo/Gemini Omni/PixVerse) are not accepted or forwarded. `callback_url` is managed server-side (polling via Worker cron).
 
 ### 7.1 Kling Family (`worker/adapters/kling.ts` — 4 models)
 
@@ -416,7 +440,7 @@ Cron scheduled() → poll()  [max 38 subrequests per run]
     - `name`: `^[\p{L}\p{N}_]{1,20}$`, unique case-insensitive, **cannot** match reserved names (`image_N`, `video_N`, `voice_N`, `keyframe_N`, `object_N`, `audio_N`, `first_frame`, `last_frame`).
     - `tag`: `character | animal | prop | costume | scene | effect | others`.
     - Limits: video elements ≤ `3`, `reference_videos + videoElements` ≤ `5`, total `refImages + refVideos + refAudios + elements` ≤ `15`.
-  - `keep_original_sound`: boolean, requires `reference_videos`. Audio is always on (`generateAudio: true`).
+  - `keep_original_sound`: boolean, requires `reference_videos` (rejected even when `false` if `reference_videos` is absent). Audio is always on (`generateAudio: true`).
 - **`kling-v4-flash`:**
   - `images`: max `1` (no last frame). **Cannot** combine with `reference_*` or send `aspect_ratio` with `images`.
   - `reference_images`: 1–10 · `reference_videos`: 1–5. **No** `reference_audios` or `elements`.
@@ -446,7 +470,7 @@ All Seedance models accept `aspect_ratio` from: `adaptive`, `21:9`, `16:9`, `4:3
 | `seedance-2-mini` | `480p`, **`720p`** | `4–15s` (`5`) | 9 / 3 / 3 | **none** *(rejected if sent)* | `seed`, `return_last_frame` | `480p`: `$0.0170/s` (`$0.172` / `+$0.0107`) · `720p`: `$0.0360/s` (`$0.36` / `+$0.0224`) |
 
 *\*`reference_audios` requires at least one `reference_images` or `reference_videos`.*
-- **`seedance-2.5` Draft → Final:** `draft: true` requires `resolution: "480p"`. Passing `draft_task_id` only allows `resolution` (`"1080p"` default or `"4K"`), `output_format`, and `return_last_frame`.
+- **`seedance-2.5` Draft → Final:** `draft: true` requires `resolution: "480p"` and forbids `task_type: "edit" | "extend"`. Passing `draft_task_id` only allows `resolution` (`"1080p"` default or `"4K"`), `output_format` (`"mp4" | "mov"`), and `return_last_frame` (last frame image extracted from BeatAPI `output.media[]` where `type === "image"`). Drafts must be completed within **7 days**.
 
 **B. Fixed-Price Beta Models (6) — default `aspect_ratio: "16:9"`, NO first/last frame `images` (`maxImages: 0`), audio ALWAYS ON (`generate_audio: false` rejected), `reference_audios` requires visual ref, NO `seed`/`task_type`/`draft`/`return_last_frame`/`output_format`:**
 
@@ -467,8 +491,8 @@ All Seedance models accept `aspect_ratio` from: `adaptive`, `21:9`, `16:9`, `4:3
 |---|---|---|---|---|---|---|
 | `veo-3.1` | `text`, `image`, `frames`, `reference` | **`720p`**, `1080p`, `4K` | **Fixed 8s** *(sending `duration`/`seconds` is rejected!)* | **`16:9`**, `9:16`, `auto` | **`fast`**, `lite` *(`"quality"` retired 2026-12-12)* | `lite`: `$0.15` / `$0.25` / `$0.75` · `fast`: `$0.30` / `$0.40` / `$0.90` |
 
-- `images`: max `2` · `reference_images`: 1–3 URLs (cannot combine with `images`).
-- Optional fields: `enable_translation` (`boolean`), `watermark` (`string`).
+- `images`: max `2` · `reference_images`: 1–3 URLs/keys (cannot combine with `images`). `aspect_ratio: "auto"` is rejected when `reference_images` is present (use `"16:9"` or `"9:16"`).
+- Optional fields: `enable_translation` (`boolean`), `watermark` (`string`). No `duration` or `seed`.
 
 ---
 
@@ -519,7 +543,7 @@ All models: `images` max `2` (cannot combine with `reference_*`), prompt max `50
 | `grok-imagine-video-1.5` | `text`, `image`, `reference` | **`480p`**, `720p`, `1080p` | `1–15s` (`8`) | `1:1`, `16:9`, `9:16`, `3:2`, `2:3`, `auto` | Prompt max **`4096`** chars. `images` max `1`. `reference_images`: 1–7 (`480p`/`720p`), **max `1` at `1080p`**. | `480p`: **$0.025/s** · `720p`: **$0.05/s** · `1080p`: **$0.09/s** |
 | `pixverse-v7` | **`reference` only** | `480p`, **`720p`**, `1080p`, `2K` | `4–60s` (`5`) | `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `3:2`, `2:3` | **Requires** at least one `reference_*` (`img` 1–30, `vid` 1–5, `aud` 1–5). **No `images`**. Audio always on (`false` rejected). | `$0.0337` / `$0.0675` / `$0.135` / `$0.2531` per sec *(2x w/ ref video + extra ref s)* |
 | `magi-2` | `text`, `image`, `frames`, `reference` | **`1080p`** only | `4–30s` (`5`) | `16:9`, `9:16`, `1:1`, `4:3`, `3:4`, `21:9` *(forbidden w/ `images`)* | `images` max `2`. `ref_img` 1–10 · `ref_vid` 1–5 · `ref_aud` 1–5. `seed` (`0..2147483647`). `generate_audio` (def `true`). | **$0.08/s** (every mode, with or without audio) |
-| `muse-video-2` | `text`, `reference`, `edit`, `extend` | **`720p`** only | `4–30s` (`10`) | `21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16` | **Cheapest model.** **No `images`**. Total refs ≤ `20` (`img` 1–20, `vid` 1–5, `aud` 1–5). `generate_audio` (def `true`), `audio_prompt` (1–2000 chars, requires audio on), `task_type` (`auto\|reference\|edit\|extend`). Supports **`scenes`** (1–10 items `{ prompt ≤2000, duration 4–30 }`, total ≤ `300s`) **OR** **`keyframes`** (1–20 items `{ timestamp 0–30, prompt ≤2000 }`, not with `extend`) — cannot combine both. | **$0.01/s** (sum of scene durations if `scenes` used) |
+| `muse-video-2` | `text`, `reference`, `edit`, `extend` | **`720p`** only | `4–30s` (`10`) | `21:9`, `16:9`, `4:3`, `1:1`, `3:4`, `9:16` | **Cheapest model.** **No `images`**. Total refs ≤ `20` (`img` 1–20, `vid` 1–5, `aud` 1–5). `generate_audio` (def `true`), `audio_prompt` (1–2000 chars, requires audio on), `task_type` (`auto\|reference\|edit\|extend`). Supports **`scenes`** (1–10 items `{ prompt ≤2000, duration 4–30 }`, total ≤ `300s`) **OR** **`keyframes`** (1–20 items `{ timestamp 0..duration, prompt ≤2000 }`, not with `extend`) — cannot combine both. | **$0.01/s** (sum of scene durations if `scenes` used) |
 
 ---
 
@@ -542,6 +566,10 @@ All models: `images` max `2` (cannot combine with `reference_*`), prompt max `50
 | `BEATAPI_BASE_URL` | `plain_text` | Optional | `https://api.beatapi.io/v1` (default) or `https://api-asia.beatapi.io/v1` |
 | `ALLOWED_VIDEO_HOSTS` | `plain_text` | Optional | Comma-separated host/suffix allowlist override |
 | `USE_FAIL_ORDER_RPC` | `plain_text` | Optional | `"true"` to invoke `fail_order` on VerifyTaka errors |
+| `ENABLE_MULTI_MODEL_RPC` | `plain_text` | For 34 models | `"true"` after applying `supabase/migrations/20261224_multi_model_billing.sql` to persist/reload `model`, `provider`, `params_json`, `cost`, and `last_frame_key` |
+| `ALLOW_ALL_MODELS` | `plain_text` | For 34 models | `"true"` (together with `ENABLE_MULTI_MODEL_RPC="true"`) to unlock all 34 live models instead of `kling-v4.5-preview` only |
+| `CREDITS_PER_USD` | `plain_text` | With multi-model RPC | Positive number used to compute `cost = ceil(estimated_usd * CREDITS_PER_USD)` |
+| `MAX_VIDEO_MB` | `plain_text` | Optional | Overrides known-`Content-Length` generated video cap (`10`–`500` MB; default `100` MB) |
 
 ### Deploy Tooling & CLI (`scripts/deploy-worker.ts`)
 Required env vars for deploying (or in GitHub repo secrets for `.github/workflows/deploy-worker.yml`):
@@ -586,7 +614,7 @@ Your Worker expects these Supabase REST tables and RPC functions to exist:
 
 ## 10. Current Code Caveats to Know Before Scaling
 
-1. **`create_job` RPC & `poll()` SELECT do not yet persist/reload `model`, `provider`, or `params_json`:** Immediate dispatch (`POST /jobs` → `sendJob`) sends the full normalized model spec, but if a job is delayed in `queued` or retried from `sending` by `poll()`, `sendJob` falls back to `kling-v4.5-preview`. Update both your Supabase schema/RPC and `poll()` SELECTs before enabling high-cost models in production.
+1. **Multi-model persistence requires `ENABLE_MULTI_MODEL_RPC="true"`:** Apply `supabase/migrations/20261224_multi_model_billing.sql` first, then set `ENABLE_MULTI_MODEL_RPC="true"`, `CREDITS_PER_USD`, and `ALLOW_ALL_MODELS="true"` so `create_job`, `GET /jobs/:id`, and `poll()` persist and reload `model`, `provider`, and `params_json` across all 34 live models (without those flags, only `kling-v4.5-preview` is enabled).
 2. **Default `API_BASE_URL` is `https://video.boooqd.com`:** Set `API_BASE_URL` on Worker `e` if your Worker serves from a different domain, otherwise signed input frame URLs will point to the wrong host.
 3. **Separate secrets & webhook age check:** Set a dedicated `INPUT_SIGNING_SECRET` and `REQUIRE_WEBHOOK_TIMESTAMP="true"` in production.
 4. **No browser `<video>` auth header:** Because native `<video src="...">` cannot attach `Authorization: Bearer`, fetch `GET /videos/:id` in JS and bind a Blob URL (or serve via a short-lived signed URL route if you need progressive streaming).
