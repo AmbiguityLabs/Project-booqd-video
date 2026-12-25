@@ -4,8 +4,8 @@ import { DEFAULT_VIDEO_HOST_SUFFIXES } from './config.ts';
 export function corsHeaders(env: Env, extraHeaders: Record<string, string> = {}): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': env.SITE_URL,
-    'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range, Idempotency-Key, X-Deploy-Key',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
     Vary: 'Origin',
     ...extraHeaders,

@@ -104,6 +104,20 @@ export function getBeatApiBaseUrl(env: Env): string {
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
+export const MAX_BEATAPI_FILE_VIDEO_BYTES = 100 * 1024 * 1024;
+export const MAX_BEATAPI_FILE_OTHER_BYTES = 50 * 1024 * 1024;
+
+export const FREE_TEXT_MODELS = new Set([
+  'glm-5.3-flash-free',
+  'deepseek-v4.1-flash-free',
+  'hy4.1-flash-free',
+  'kimi-k3.2-flash-free',
+]);
+
+export function isBeatApiExtrasEnabled(env: Env): boolean {
+  return env.ENABLE_BEATAPI_EXTRAS === 'true';
+}
+
 export function getInputSigningSecret(env: Env): string {
   return env.INPUT_SIGNING_SECRET || env.VT_WEBHOOK_SECRET || '';
 }

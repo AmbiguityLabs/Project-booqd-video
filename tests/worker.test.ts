@@ -1562,3 +1562,597 @@ test('official BeatAPI doc audit: minimax-h3, happywan, grok-1.5, pixverse-v7, m
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// 9. BeatAPI platform features: webhooks, callback_url, cancel, live sync, files, admin, extras
+// ---------------------------------------------------------------------------
+async function signBeatApiWebhook(secret: string, timestampSec: string, rawBody: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${timestampSec}.${rawBody}`)));
+  return Array.from(sig, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+test('POST /webhook/beatapi verifies HMAC, timestamp, dedup, completes job with usage, and fails task.failed', async () => {
+  const secret = 'beatapi-wh-secret-test';
+  const env = makeEnv({ BEATAPI_WEBHOOK_SECRET: secret });
+  const nowSec = String(Math.floor(Date.now() / 1000));
+  const staleSec = String(Math.floor(Date.now() / 1000) - 600);
+  const mp4Bytes = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
+
+  const succeedPayload = JSON.stringify({
+    id: 'evt_succ_1',
+    type: 'task.succeeded',
+    data: {
+      id: DRAFT_TASK_ID,
+      status: 'succeeded',
+      output: { url: 'https://cdn.beatapi.io/out/webhook.mp4' },
+      usage: {
+        credits_reserved: 0.788,
+        credits_charged: 0.788,
+        credits_settled: 0.788,
+        credits_refunded: 0,
+        billable_duration_seconds: 5,
+      },
+    },
+  });
+  const validSig = await signBeatApiWebhook(secret, nowSec, succeedPayload);
+
+  // Invalid signature -> 401
+  const badSigRes = await worker.fetch(
+    new Request('https://api.example.com/webhook/beatapi', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-beatapi-event': 'task.succeeded',
+        'x-beatapi-timestamp': nowSec,
+        'x-beatapi-signature': '0'.repeat(64),
+      },
+      body: succeedPayload,
+    }),
+    env,
+  );
+  assert.equal(badSigRes.status, 401);
+  assert.equal(((await badSigRes.json()) as { error: string }).error, 'signature');
+
+  // Stale timestamp -> 401
+  const staleSig = await signBeatApiWebhook(secret, staleSec, succeedPayload);
+  const staleRes = await worker.fetch(
+    new Request('https://api.example.com/webhook/beatapi', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-beatapi-event': 'task.succeeded',
+        'x-beatapi-timestamp': staleSec,
+        'x-beatapi-signature': staleSig,
+      },
+      body: succeedPayload,
+    }),
+    env,
+  );
+  assert.equal(staleRes.status, 401);
+  assert.equal(((await staleRes.json()) as { error: string }).error, 'stale_timestamp');
+
+  // Valid succeeded webhook -> streams video, finishes job, returns usage
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes(`provider_task_id=eq.${DRAFT_TASK_ID}`)) {
+        return jsonRes([
+          {
+            id: JOB_1,
+            user_id: USER_A,
+            model: 'kling-v4.5-preview',
+            provider: 'beatapi',
+            status: 'running',
+            seconds: 5,
+            resolution: '1080p',
+            params_json: {},
+            provider_task_id: DRAFT_TASK_ID,
+          },
+        ]);
+      }
+      if (call.url === 'https://cdn.beatapi.io/out/webhook.mp4') {
+        return new Response(mp4Bytes, {
+          status: 200,
+          headers: { 'Content-Type': 'video/mp4', 'Content-Length': String(mp4Bytes.byteLength) },
+        });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/finish_job')) return jsonRes(true);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const okRes = await worker.fetch(
+        new Request('https://api.example.com/webhook/beatapi', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-beatapi-event': 'task.succeeded',
+            'x-beatapi-timestamp': nowSec,
+            'x-beatapi-signature': validSig,
+          },
+          body: succeedPayload,
+        }),
+        env,
+      );
+      assert.equal(okRes.status, 200);
+      const okJson = (await okRes.json()) as { ok: boolean; action: string; usage: { credits_charged: number; billable_duration_seconds: number } };
+      assert.equal(okJson.ok, true);
+      assert.equal(okJson.action, 'done');
+      assert.equal(okJson.usage.credits_charged, 0.788);
+      assert.equal(okJson.usage.billable_duration_seconds, 5);
+      assert.equal(calls.some((c) => c.url.endsWith('/rest/v1/rpc/finish_job')), true);
+
+      // Duplicate event ID -> ignored cleanly without calling DB again
+      const dupRes = await worker.fetch(
+        new Request('https://api.example.com/webhook/beatapi', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-beatapi-event': 'task.succeeded',
+            'x-beatapi-timestamp': nowSec,
+            'x-beatapi-signature': validSig,
+          },
+          body: succeedPayload,
+        }),
+        env,
+      );
+      assert.equal(dupRes.status, 200);
+      assert.equal(((await dupRes.json()) as { duplicate?: boolean }).duplicate, true);
+    },
+  );
+
+  // task.failed -> calls fail_job
+  const failPayload = JSON.stringify({
+    id: 'evt_fail_1',
+    type: 'task.failed',
+    data: { id: DRAFT_TASK_ID, status: 'failed', usage: { credits_refunded: 0.5 } },
+  });
+  const failSig = await signBeatApiWebhook(secret, nowSec, failPayload);
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes(`provider_task_id=eq.${DRAFT_TASK_ID}`)) {
+        return jsonRes([
+          {
+            id: JOB_2,
+            user_id: USER_A,
+            model: 'kling-v4.5-preview',
+            provider: 'beatapi',
+            status: 'running',
+            seconds: 5,
+            resolution: '1080p',
+            params_json: {},
+            provider_task_id: DRAFT_TASK_ID,
+          },
+        ]);
+      }
+      if (call.url.endsWith('/rest/v1/rpc/fail_job')) return jsonRes(true);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const failRes = await worker.fetch(
+        new Request('https://api.example.com/webhook/beatapi', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-beatapi-event': 'task.failed',
+            'x-beatapi-timestamp': nowSec,
+            'x-beatapi-signature': failSig,
+          },
+          body: failPayload,
+        }),
+        env,
+      );
+      assert.equal(failRes.status, 200);
+      const failJson = (await failRes.json()) as { action: string; usage: { credits_refunded: number } };
+      assert.equal(failJson.action, 'failed');
+      assert.equal(failJson.usage.credits_refunded, 0.5);
+      assert.equal(calls.some((c) => c.url.endsWith('/rest/v1/rpc/fail_job')), true);
+    },
+  );
+});
+
+test('sendJob attaches callback_url for BeatAPI only (never PiAPI) when BEATAPI_CALLBACK_URL is set', async () => {
+  const cbUrl = 'https://api.example.com/webhook/beatapi';
+  const env = makeEnv({ BEATAPI_CALLBACK_URL: cbUrl });
+
+  // BeatAPI job gets callback_url
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/create_job')) return jsonRes(JOB_1);
+      if (call.url.endsWith('/rest/v1/rpc/claim_job')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/set_task')) return jsonRes(true);
+      if (call.url.includes('/rest/v1/jobs')) return jsonRes([{ created_at: '2026-12-25T00:00:00.000Z' }]);
+      if (call.url.includes('api.beatapi.io/v1/videos/tasks')) return jsonRes({ data: { id: DRAFT_TASK_ID } });
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        postJobReq({ key: 'idem_cb_beat_01', model: 'kling-v4.5-preview', prompt: 'Sunrise', duration: 5, resolution: '1080p' }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const beatCall = calls.find((c) => c.url.includes('api.beatapi.io/v1/videos/tasks'));
+      assert.ok(beatCall);
+      assert.equal((beatCall.body as Record<string, unknown>).callback_url, cbUrl);
+    },
+  );
+
+  // PiAPI job never gets callback_url
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/create_job')) return jsonRes(JOB_2);
+      if (call.url.endsWith('/rest/v1/rpc/claim_job')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/set_task')) return jsonRes(true);
+      if (call.url.includes('/rest/v1/jobs')) return jsonRes([{ created_at: '2026-12-25T00:00:00.000Z' }]);
+      if (call.url.includes('api.piapi.ai/api/v1/task')) return jsonRes({ data: { task_id: 'pi_123' } });
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        postJobReq({ key: 'idem_cb_pi_001', model: 'kling-v4.5-preview', prompt: 'Sunrise', duration: 5, resolution: '480p' }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const piCall = calls.find((c) => c.url.includes('api.piapi.ai/api/v1/task'));
+      assert.ok(piCall);
+      assert.equal('callback_url' in (piCall.body as Record<string, unknown>), false);
+    },
+  );
+});
+
+test('POST /jobs/:id/cancel maps 200 refund, 409 task_not_queued, 404 owner mismatch, and 400 PiAPI', async () => {
+  const env = makeEnv();
+
+  // 200 cancel succeeds -> calls fail_job
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.includes(`id=eq.${JOB_1}&user_id=eq.${USER_A}`)) {
+        return jsonRes([{ id: JOB_1, user_id: USER_A, status: 'running', provider: 'beatapi', provider_task_id: DRAFT_TASK_ID }]);
+      }
+      if (call.url === `https://api.beatapi.io/v1/tasks/${DRAFT_TASK_ID}/cancel`) {
+        return jsonRes({ data: { status: 'failed', error_code: 'task_cancelled', usage: { credits_refunded: 0.788 } } });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/fail_job')) return jsonRes(true);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        new Request(`https://api.example.com/jobs/${JOB_1}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token' },
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as { ok: boolean; error_code: string; usage: { credits_refunded: number } };
+      assert.equal(json.ok, true);
+      assert.equal(json.error_code, 'task_cancelled');
+      assert.equal(json.usage.credits_refunded, 0.788);
+      assert.equal(calls.some((c) => c.url.endsWith('/rest/v1/rpc/fail_job')), true);
+    },
+  );
+
+  // 409 task_not_queued
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.includes(`id=eq.${JOB_1}`)) {
+        return jsonRes([{ id: JOB_1, user_id: USER_A, status: 'running', provider: 'beatapi', provider_task_id: DRAFT_TASK_ID }]);
+      }
+      if (call.url.endsWith('/cancel')) {
+        return jsonRes({ error: { code: 'task_not_queued', message: 'Already processing' } }, 409);
+      }
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request(`https://api.example.com/jobs/${JOB_1}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token' },
+        }),
+        env,
+      );
+      assert.equal(res.status, 409);
+      assert.equal(((await res.json()) as { error: string }).error, 'task_not_queued');
+    },
+  );
+
+  // 404 wrong owner
+  await withMockFetch(
+    (call) => authHandler(call.url, call.headers) || jsonRes([]),
+    async () => {
+      const res = await worker.fetch(
+        new Request(`https://api.example.com/jobs/${JOB_1}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-b-token' },
+        }),
+        env,
+      );
+      assert.equal(res.status, 404);
+    },
+  );
+
+  // 400 cancel_unsupported on PiAPI
+  await withMockFetch(
+    (call) =>
+      authHandler(call.url, call.headers) ||
+      jsonRes([{ id: JOB_2, user_id: USER_A, status: 'running', provider: 'piapi', provider_task_id: 'pi_123' }]),
+    async () => {
+      const res = await worker.fetch(
+        new Request(`https://api.example.com/jobs/${JOB_2}/cancel`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token' },
+        }),
+        env,
+      );
+      assert.equal(res.status, 400);
+      assert.equal(((await res.json()) as { error: string }).error, 'cancel_unsupported');
+    },
+  );
+});
+
+test('GET /models?live=true merges live availability/pricing and GET /catalog returns public catalog', async () => {
+  const env = makeEnv();
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes('/media/models?media_type=video')) {
+        return jsonRes({
+          data: {
+            data: [
+              {
+                id: 'kling-v4.5-preview',
+                availability: 'available',
+                availability_checked_at: '2026-12-25T00:00:00Z',
+                contract_version: 2,
+                requires_topup: false,
+              },
+            ],
+          },
+        });
+      }
+      if (call.url.includes('/media/models?media_type=image')) return jsonRes({ data: { data: [{ id: 'flux-2' }] } });
+      if (call.url.includes('/media/models?media_type=audio')) return jsonRes({ data: { data: [{ id: 'suno-5' }] } });
+      if (call.url.includes('/workflows')) return jsonRes({ data: [{ id: 'music-video' }] });
+      if (call.url.includes('/text/models')) return jsonRes({ data: [{ id: 'glm-5.3-flash-free' }] });
+      if (call.url.includes('/effects')) return jsonRes({ data: [] });
+      if (call.url.includes('/pricing')) {
+        return jsonRes({
+          data: {
+            groups: [
+              {
+                model: 'Kling 4.5 Preview',
+                category: 'video',
+                specs: [{ id: 'kling-v4.5-preview-1080p', spec: '1080p', beatapiUsd: 0.1576, official: 0.22 }],
+              },
+            ],
+          },
+        });
+      }
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const liveRes = await worker.fetch(new Request('https://api.example.com/models?live=true'), env);
+      assert.equal(liveRes.status, 200);
+      const liveBody = (await liveRes.json()) as {
+        data: { id: string; availability: string; contract_version: number; live_pricing: { beatapiUsd: number }[] }[];
+      };
+      const k45 = liveBody.data.find((m) => m.id === 'kling-v4.5-preview')!;
+      assert.equal(k45.availability, 'available');
+      assert.equal(k45.contract_version, 2);
+      assert.equal(k45.live_pricing[0]?.beatapiUsd, 0.1576);
+
+      const catRes = await worker.fetch(new Request('https://api.example.com/catalog?pricing=true'), env);
+      assert.equal(catRes.status, 200);
+      const catJson = (await catRes.json()) as Record<string, unknown>;
+      assert.ok(catJson.video);
+      assert.ok(catJson.image);
+      assert.ok(catJson.audio);
+      assert.ok(catJson.workflows);
+      assert.ok(catJson.text);
+      assert.ok(catJson.pricing);
+    },
+  );
+});
+
+test('POST /uploads?target=beatapi requires auth and relays file to BeatAPI /v1/files', async () => {
+  const env = makeEnv();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+
+  const unauthRes = await worker.fetch(
+    new Request('https://api.example.com/uploads?target=beatapi', { method: 'POST', body: pngBytes }),
+    env,
+  );
+  assert.equal(unauthRes.status, 401);
+
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url === 'https://api.beatapi.io/v1/files') {
+        return jsonRes({ data: { id: 'file_123', url: 'https://cdn.beatapi.io/files/file_123.png' } });
+      }
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request('https://api.example.com/uploads?target=beatapi', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'image/png' },
+          body: pngBytes,
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { data: { id: string } };
+      assert.equal(body.data.id, 'file_123');
+    },
+  );
+});
+
+test('/admin/beatapi/* enforces DEPLOY_ADMIN_KEY (503 unset, 401 wrong, 200 valid)', async () => {
+  // 503 when DEPLOY_ADMIN_KEY is not configured
+  const unsetRes = await worker.fetch(
+    new Request('https://api.example.com/admin/beatapi/usage?period=7d'),
+    makeEnv({ DEPLOY_ADMIN_KEY: undefined }),
+  );
+  assert.equal(unsetRes.status, 503);
+
+  const env = makeEnv({ DEPLOY_ADMIN_KEY: 'super-secret-admin' });
+  // 401 when wrong key
+  const badRes = await worker.fetch(
+    new Request('https://api.example.com/admin/beatapi/usage?period=7d', {
+      headers: { 'X-Deploy-Key': 'wrong' },
+    }),
+    env,
+  );
+  assert.equal(badRes.status, 401);
+
+  await withMockFetch(
+    (call) => {
+      if (call.url.endsWith('/usage?period=7d')) return jsonRes({ data: { period: '7d', total_usd: 1.25 } });
+      if (call.url.endsWith('/account')) return jsonRes({ data: { balance_usd: 42 } });
+      if (call.url.endsWith('/tasks?status=queued&limit=5')) return jsonRes({ data: [] });
+      if (call.url.endsWith('/webhooks/default/secret')) return jsonRes({ data: { secret: 'whsec_test' } });
+      if (call.method === 'POST' && call.url.endsWith('/webhooks')) return jsonRes({ data: { id: 'wh_1' } }, 201);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const hdrs = { Authorization: 'Bearer super-secret-admin' };
+      assert.equal((await worker.fetch(new Request('https://api.example.com/admin/beatapi/usage?period=7d', { headers: hdrs }), env)).status, 200);
+      assert.equal((await worker.fetch(new Request('https://api.example.com/admin/beatapi/account', { headers: hdrs }), env)).status, 200);
+      assert.equal((await worker.fetch(new Request('https://api.example.com/admin/beatapi/tasks?status=queued&limit=5', { headers: hdrs }), env)).status, 200);
+      assert.equal((await worker.fetch(new Request('https://api.example.com/admin/beatapi/webhooks/secret', { headers: hdrs }), env)).status, 200);
+      const createWh = await worker.fetch(
+        new Request('https://api.example.com/admin/beatapi/webhooks', {
+          method: 'POST',
+          headers: { ...hdrs, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: 'https://api.example.com/webhook/beatapi', events: ['task.succeeded'] }),
+        }),
+        env,
+      );
+      assert.equal(createWh.status, 201);
+    },
+  );
+});
+
+test('/ai/* fails closed when flag off, allows *-free text for JWT users, and validates all BeatAPI extra specs', async () => {
+  const lockedEnv = makeEnv({ ENABLE_BEATAPI_EXTRAS: 'false' });
+
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      if (call.url.endsWith('/chat/completions')) return jsonRes({ choices: [{ message: { content: 'hi' } }] });
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const modLocked = await worker.fetch(
+        new Request('https://api.example.com/ai/moderations', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ input: 'hello' }),
+        }),
+        lockedEnv,
+      );
+      assert.equal(modLocked.status, 403);
+      assert.equal(((await modLocked.json()) as { error: string }).error, 'extras_disabled');
+
+      // Free text model works for JWT user even when flag is off
+      const freeOk = await worker.fetch(
+        new Request('https://api.example.com/ai/text', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'glm-5.3-flash-free', messages: [{ role: 'user', content: 'hi' }] }),
+        }),
+        lockedEnv,
+      );
+      assert.equal(freeOk.status, 200);
+
+      // Paid text model rejected for non-admin user
+      const paidBlocked = await worker.fetch(
+        new Request('https://api.example.com/ai/text', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }),
+        }),
+        lockedEnv,
+      );
+      assert.equal(paidBlocked.status, 403);
+      assert.equal(((await paidBlocked.json()) as { error: string }).error, 'model_disabled');
+    },
+  );
+
+  const openEnv = makeEnv({ ENABLE_BEATAPI_EXTRAS: 'true' });
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      return jsonRes({ data: { id: 'ok_1' } });
+    },
+    async () => {
+      const postAi = (path: string, body: unknown) =>
+        worker.fetch(
+          new Request(`https://api.example.com/ai/${path}`, {
+            method: 'POST',
+            headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }),
+          openEnv,
+        );
+
+      assert.equal((await postAi('moderations', { input: 'safe prompt' })).status, 200);
+      assert.equal(
+        (await postAi('decisions', { model: 'jev-1.14-free', state: {}, questions: [{ type: 'noul' }] })).status,
+        400,
+      );
+      assert.equal(
+        (await postAi('decisions', { model: 'jev-1.14', state: { prompt: 'hi' }, questions: [{ type: 'noul' }] })).status,
+        200,
+      );
+      assert.equal((await postAi('images/tasks', { model: 'flux-2', prompt: 'cat' })).status, 200);
+      assert.equal((await postAi('audios/tasks', { model: 'suno-5', prompt: 'jazz' })).status, 200);
+      assert.equal(
+        (await postAi('workflows/ecommerce-video/tasks', { images: ['https://example.com/p.jpg'], duration: 5 })).status,
+        400,
+      );
+      assert.equal(
+        (await postAi('workflows/ecommerce-video/tasks', { images: ['https://example.com/p.jpg'], duration: 15 })).status,
+        200,
+      );
+      assert.equal(
+        (await postAi('workflows/music-video/tasks', { audio_url: 'https://example.com/song.mp3' })).status,
+        200,
+      );
+      assert.equal(
+        (await postAi('workflows/video-analysis/tasks', { video_url: 'https://example.com/v.mp4', prompt: 'summarize' })).status,
+        200,
+      );
+      assert.equal((await postAi('effects/tasks', { effect_id: 'eff_1' })).status, 200);
+      assert.equal(
+        (await postAi('realtime/sessions', { max_duration_seconds: 30, allowed_origins: ['https://app.example.com'] })).status,
+        400,
+      );
+      assert.equal(
+        (await postAi('realtime/sessions', { max_duration_seconds: 60, allowed_origins: ['https://app.example.com'] })).status,
+        200,
+      );
+    },
+  );
+});
+

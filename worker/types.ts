@@ -33,6 +33,18 @@ export interface Env {
   ALLOW_ALL_MODELS?: string;       // Set "true" only alongside ENABLE_MULTI_MODEL_RPC="true" to unlock all 34 live models
   CREDITS_PER_USD?: string;        // Required when ENABLE_MULTI_MODEL_RPC="true" (positive number, includes your margin)
   MAX_VIDEO_MB?: string;           // Optional override for max streamed MP4 size (default: 100 MB)
+  BEATAPI_WEBHOOK_SECRET?: string; // Per-key callback secret (GET /v1/webhooks/default/secret) or whsec_* endpoint secret
+  BEATAPI_CALLBACK_URL?: string;   // Optional public HTTPS URL (e.g. https://api.example.com/webhook/beatapi) auto-sent on BeatAPI creates
+  ENABLE_BEATAPI_EXTRAS?: string;  // Set "true" to enable /ai/* BeatAPI product routes (image/audio/workflow/moderation/decisions/realtime)
+  DEPLOY_ADMIN_KEY?: string;       // Optional admin bearer key protecting /admin/beatapi/* ops endpoints on the Worker
+}
+
+export interface BeatApiUsage {
+  credits_reserved: number | null;
+  credits_charged: number | null;
+  credits_settled: number | null;
+  credits_refunded: number | null;
+  billable_duration_seconds: number | null;
 }
 
 export type ProviderName = 'beatapi' | 'piapi';

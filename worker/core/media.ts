@@ -157,7 +157,7 @@ export async function buildSignedInputUrl(env: Env, key: string, baseTimestampMs
 
 const UPLOAD_LOG = new Map<string, number[]>();
 
-function checkUploadRateLimit(uid: string, nowMs = Date.now()): boolean {
+export function checkUploadRateLimit(uid: string, nowMs = Date.now()): boolean {
   const hourAgo = nowMs - 3600_000;
   const minuteAgo = nowMs - 60_000;
 

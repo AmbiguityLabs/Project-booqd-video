@@ -14,11 +14,22 @@ import { authenticatedUserId, createSubrequestBudget, db, patchJobs, rpc } from 
 import { agoIso, corsHeaders, isAllowedVideoUrl, jsonResponse, parseSingleByteRange } from './core/http.ts';
 import {
   buildSignedInputUrl,
+  checkUploadRateLimit,
   handleServeInputFrame,
   handleUploadInputFrame,
-  saveLastFrameToR2,
   streamVideoToR2,
 } from './core/media.ts';
+import {
+  completeBeatApiTask,
+  fetchLiveVideoMetadata,
+  handleBeatApiAdmin,
+  handleBeatApiWebhook,
+  handleCancelJob,
+  handlePublicCatalog,
+  resolveBeatApiCallbackUrl,
+  uploadToBeatApiFiles,
+} from './core/beatapi-platform.ts';
+import { handleBeatApiExtras } from './core/beatapi-extras.ts';
 import { handleTopup, handleVerifyTakaWebhook } from './core/payments.ts';
 import { getAdapter, listAdapters } from './core/registry.ts';
 import type { Env, JobRow, RawJobInput, SubrequestBudget } from './types.ts';
@@ -76,13 +87,21 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
     return;
   }
 
+  const requestBody =
+    built.provider === 'beatapi' && built.body.callback_url === undefined
+      ? (() => {
+          const cb = resolveBeatApiCallbackUrl(env);
+          return cb ? { ...built.body, callback_url: cb } : built.body;
+        })()
+      : built.body;
+
   let res: Response;
   try {
     if (budget) budget.take(1);
     res = await fetch(built.url, {
       method: 'POST',
       headers: built.headers,
-      body: JSON.stringify(built.body),
+      body: JSON.stringify(requestBody),
     });
   } catch (err) {
     console.log('provider send network error', job.id, err instanceof Error ? err.message : String(err));
@@ -121,19 +140,32 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
   }
 }
 
-async function handleListModels(env: Env): Promise<Response> {
-  const models = listAdapters().map((a) => ({
-    id: a.id,
-    family: a.family,
-    name: a.displayName,
-    enabled: isModelEnabled(env, a.id),
-    providers: a.providers,
-    default_provider: a.defaultProvider,
-    input_modes: a.inputModes,
-    requires_topup: a.requiresTopup,
-    pricing_note: a.pricingNote,
-    capabilities: a.capabilities ?? {},
-  }));
+async function handleListModels(req: Request, env: Env): Promise<Response> {
+  const wantLive = new URL(req.url).searchParams.get('live') === 'true';
+  const liveMeta = wantLive ? await fetchLiveVideoMetadata(env) : null;
+  const models = listAdapters().map((a) => {
+    const live = liveMeta?.get(a.id);
+    return {
+      id: a.id,
+      family: a.family,
+      name: a.displayName,
+      enabled: isModelEnabled(env, a.id),
+      providers: a.providers,
+      default_provider: a.defaultProvider,
+      input_modes: a.inputModes,
+      requires_topup: live?.requires_topup ?? a.requiresTopup,
+      pricing_note: a.pricingNote,
+      capabilities: a.capabilities ?? {},
+      ...(wantLive
+        ? {
+            availability: live?.availability ?? null,
+            availability_checked_at: live?.availability_checked_at ?? null,
+            contract_version: live?.contract_version ?? null,
+            live_pricing: live?.live_pricing ?? [],
+          }
+        : {}),
+    };
+  });
   return jsonResponse(env, { data: models });
 }
 
@@ -457,9 +489,15 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
         video_url?: unknown;
         media?: { type?: unknown; url?: unknown; mime_type?: unknown }[];
       };
+      usage?: unknown;
     };
   } | null;
   const t = payload?.data;
+  if (!isPi) {
+    if (t) await completeBeatApiTask(env, j, t, budget);
+    return;
+  }
+
   const status = String(t?.status || '').toLowerCase();
 
   if (TERMINAL_FAIL_STATUSES.has(status)) {
@@ -467,14 +505,8 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
     return;
   }
 
-  const videoMediaItem = Array.isArray(t?.output?.media)
-    ? t.output.media.find((m) => m && m.type === 'video' && typeof m.url === 'string') || t.output.media[0]
-    : undefined;
-  const videoUrl = isPi
-    ? t?.output?.video || t?.output?.video_url
-    : t?.output?.url || videoMediaItem?.url;
-
-  if (status !== (isPi ? 'completed' : 'succeeded') || typeof videoUrl !== 'string' || !videoUrl) return;
+  const videoUrl = t?.output?.video || t?.output?.video_url;
+  if (status !== 'completed' || typeof videoUrl !== 'string' || !videoUrl) return;
   if (!isAllowedVideoUrl(videoUrl, env)) {
     await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'invalid_provider_url' }, budget).catch(() => {});
     return;
@@ -494,34 +526,12 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
     return;
   }
 
-  const isMov = (j.params_json as { output_format?: unknown } | null)?.output_format === 'mov';
-  const outExt = isMov ? 'mov' : 'mp4';
-  const outContentType = isMov ? 'video/quicktime' : 'video/mp4';
-  const key = `${j.user_id}/${j.id}.${outExt}`;
+  const key = `${j.user_id}/${j.id}.mp4`;
   try {
-    await streamVideoToR2(env, key, videoRes, outContentType);
+    await streamVideoToR2(env, key, videoRes, 'video/mp4');
   } catch {
     await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'media_too_large' }, budget).catch(() => {});
     return;
-  }
-
-  const wantsLastFrame = Boolean((j.params_json as { return_last_frame?: unknown } | null)?.return_last_frame);
-  if (!isPi && wantsLastFrame && j.user_id && budget.hasBudget(2)) {
-    const lastFrameUrl = Array.isArray(t?.output?.media)
-      ? t.output.media.find((m) => m && m.type === 'image' && typeof m.url === 'string')?.url
-      : undefined;
-    if (typeof lastFrameUrl === 'string' && lastFrameUrl && isAllowedVideoUrl(lastFrameUrl, env)) {
-      try {
-        budget.take(1);
-        const frameRes = await fetch(lastFrameUrl, { redirect: 'manual' });
-        const frameCt = (frameRes.headers.get('Content-Type') || '').toLowerCase();
-        if (frameRes.ok && frameCt.startsWith('image/')) {
-          await saveLastFrameToR2(env, j.user_id, j.id, frameRes);
-        }
-      } catch {
-        // Optional last frame fetch must never block completing the video job.
-      }
-    }
   }
 
   await rpc(env, 'finish_job', { p_job: j.id, p_video_key: key }, budget);
@@ -610,14 +620,40 @@ export default {
   },
 
   async fetch(req: Request, env: Env): Promise<Response> {
-    const { pathname } = new URL(req.url);
+    const parsedUrl = new URL(req.url);
+    const { pathname, searchParams } = parsedUrl;
     try {
       if (req.method === 'OPTIONS') return jsonResponse(env, {});
-      if (req.method === 'GET' && pathname === '/models') return await handleListModels(env);
+      if (req.method === 'GET' && pathname === '/models') return await handleListModels(req, env);
+      if (req.method === 'GET' && pathname === '/catalog') return await handlePublicCatalog(req, env);
       if (req.method === 'POST' && pathname === '/topup') return await handleTopup(req, env);
       if (req.method === 'POST' && pathname === '/webhook/verifytaka') return await handleVerifyTakaWebhook(req, env);
-      if (req.method === 'POST' && pathname === '/uploads') return await handleUploadInputFrame(req, env);
+      if (req.method === 'POST' && pathname === '/webhook/beatapi') return await handleBeatApiWebhook(req, env);
+      if (req.method === 'POST' && pathname === '/uploads') {
+        if (searchParams.get('target') === 'beatapi') {
+          const uid = await authenticatedUserId(req, env);
+          if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+          if (!checkUploadRateLimit(uid)) {
+            return jsonResponse(env, { error: 'rate_limited', message: 'Upload limit exceeded.' }, 429);
+          }
+          return await uploadToBeatApiFiles(req, env);
+        }
+        return await handleUploadInputFrame(req, env);
+      }
       if (req.method === 'POST' && pathname === '/jobs') return await handleCreateJob(req, env);
+
+      const cancelMatch = pathname.match(/^\/jobs\/([0-9a-f-]{36})\/cancel$/i);
+      if (req.method === 'POST' && cancelMatch) {
+        return await handleCancelJob(req, env, cancelMatch[1]);
+      }
+
+      if (pathname.startsWith('/admin/beatapi/')) {
+        return await handleBeatApiAdmin(req, env, pathname.slice('/admin/beatapi/'.length));
+      }
+
+      if (pathname.startsWith('/ai/')) {
+        return await handleBeatApiExtras(req, env, pathname.slice('/ai/'.length));
+      }
 
       const inputMatch = pathname.match(INPUT_ROUTE_RE);
       if ((req.method === 'GET' || req.method === 'HEAD') && inputMatch) {

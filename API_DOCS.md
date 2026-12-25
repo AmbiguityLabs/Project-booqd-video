@@ -14,8 +14,8 @@ This document covers **every route, header, field, enum, limit, pricing formula,
 ### Global Limits & Rules
 - **CORS:** Every Worker response includes:
   - `Access-Control-Allow-Origin: <SITE_URL>` (exact origin, never `*`)
-  - `Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS`
-  - `Access-Control-Allow-Headers: Authorization, Content-Type, Range`
+  - `Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS`
+  - `Access-Control-Allow-Headers: Authorization, Content-Type, Range, Idempotency-Key, X-Deploy-Key`
   - `Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges`
   - `Vary: Origin`
   - Note: Admin routes (`/api/admin/deploy*`) on `server.ts` do **not** emit CORS headers.
@@ -45,6 +45,13 @@ This document covers **every route, header, field, enum, limit, pricing formula,
 | `GET\|HEAD /inputs/:uid/:file` | HMAC Query Signature | `?exp=<unix_sec>&sig=<64-char hex HMAC-SHA256>` |
 | `POST /webhook/verifytaka` | HMAC Header Signature | `X-VerifyTaka-Signature` (+ optional/enforced `X-VerifyTaka-Timestamp`) |
 | `GET /`, `/health`, `/api/health` | None (`server.ts` only) | — |
+| `GET /catalog` | None (Public) | — (live BeatAPI catalog, 5-min cache) |
+| `POST /jobs/:id/cancel` | Supabase User JWT | `Authorization: Bearer <access_token>` (owner only, BeatAPI queued only) |
+| `POST /uploads?target=beatapi` | Supabase User JWT | `Authorization: Bearer <access_token>` (relays to BeatAPI `/v1/files`) |
+| `POST /webhook/beatapi` | HMAC Header Signature | `x-beatapi-timestamp` + `x-beatapi-signature` (`BEATAPI_WEBHOOK_SECRET`) |
+| `GET\|POST\|DELETE /admin/beatapi/*` | Deploy Admin Key | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` |
+| `POST /ai/text` (`*-free` models) | Supabase User JWT or Admin Key | Free models open to JWT users (rate-limited); paid models require Admin Key |
+| `POST\|GET\|DELETE /ai/*` | JWT (`ENABLE_BEATAPI_EXTRAS="true"`) or Admin Key | Fail-closed `403 extras_disabled` unless enabled |
 | `GET /api/admin/deploy/status` | Deploy Admin Key (`server.ts` only) | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` |
 | `POST /api/admin/deploy` | Deploy Admin Key (`server.ts` only) | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` |
 
@@ -330,6 +337,34 @@ Receives payment confirmation webhooks from VerifyTaka.
 | `GET /api/admin/deploy/status` | `DEPLOY_ADMIN_KEY` | Returns booleans for configured Cloudflare env vars, `authMode`, `workerName`, `cronSchedule`, and names of available worker secret keys in `process.env`. Returns `503 deploy_disabled` if `DEPLOY_ADMIN_KEY` is unset. |
 | `POST /api/admin/deploy` | `DEPLOY_ADMIN_KEY` | Triggers `scripts/deploy-worker.ts`. Body: `{ mode?: "replace" \| "hard-delete", confirmHardDelete?: boolean, dryRun?: boolean, syncSecretsFromEnv?: boolean, cronSchedule?: string }`. `hard-delete` requires `confirmHardDelete: true`. |
 
+### 4.10 Additional BeatAPI Platform & Extra API Routes
+
+- **`GET /models?live=true`:** Merges live BeatAPI `availability`, `availability_checked_at`, `contract_version`, `requires_topup`, and `live_pricing[]` (5-min cache; graceful fallback if upstream is unreachable). Default `GET /models` remains unchanged and instant.
+- **`GET /catalog`:** Public read-only BeatAPI catalog (`media_type=video|image|audio`, or full summary of video, image, audio, workflows, text models incl. `-free`, effects; add `?pricing=true` to include live pricing groups).
+- **`POST /webhook/beatapi`:** Verifies `x-beatapi-signature` (64-char hex HMAC-SHA256 over `${x-beatapi-timestamp}.${rawBody}` with `BEATAPI_WEBHOOK_SECRET`), rejects timestamps outside 300s, deduplicates settled event `id`s, logs BeatAPI `usage.*` (`credits_reserved`, `credits_charged`, `credits_settled`, `credits_refunded`, `billable_duration_seconds`), streams video/MOV + optional last frame to R2, and calls `finish_job`/`fail_job`. Configure `BEATAPI_CALLBACK_URL` to auto-attach `callback_url` to BeatAPI tasks only (never PiAPI).
+- **`POST /jobs/:id/cancel`:** Cancels a queued BeatAPI task owned by the caller via `POST /v1/tasks/{task_id}/cancel`. Returns `200` + calls `fail_job` (refund path) on success, `409 task_not_queued` if already running/finished, `404 not_found` for wrong owner, or `400 cancel_unsupported` for PiAPI jobs.
+- **`POST /uploads?target=beatapi`:** Authenticated, rate-limited relay to BeatAPI `POST /v1/files` (video up to `100 MB`, other media up to `50 MB`, retained ≥72h; note Express wrapper raw limit is `28 MB` locally).
+- **`/admin/beatapi/*` (`DEPLOY_ADMIN_KEY` required; `503 admin_disabled` if unset):**
+  - `GET /admin/beatapi/usage?period=24h|7d|30d|all`
+  - `GET /admin/beatapi/account`
+  - `GET /admin/beatapi/tasks` (`status`, `model`, `created_after`, `created_before`, `cursor`, `limit` 1–100)
+  - `GET /admin/beatapi/tasks/:taskId`
+  - `POST /admin/beatapi/tasks/:taskId/cancel`
+  - `GET /admin/beatapi/webhooks/secret`
+  - `GET /admin/beatapi/webhooks`, `POST /admin/beatapi/webhooks` (`url` public HTTPS ≤2048 chars), `DELETE /admin/beatapi/webhooks/:id`
+- **`/ai/*` (fail-closed `403 extras_disabled` unless `ENABLE_BEATAPI_EXTRAS="true"` or valid `DEPLOY_ADMIN_KEY`; `*-free` text models open to JWT users with rate limiting):**
+  - `POST /ai/moderations` → `/v1/moderations` (string or array with ≤4 public HTTPS `image_url` items)
+  - `POST /ai/decisions` → `/v1/decisions` (`jev-1.14` / `jev-1.13` only; blocks retired `*-free`; question types `noul|choice|score|box`; optional `images` 1–10 HTTPS URLs)
+  - `POST /ai/text` → `/v1/chat/completions` (non-admin allowlist: `glm-5.3-flash-free`, `deepseek-v4.1-flash-free`, `hy4.1-flash-free`, `kimi-k3.2-flash-free`; `stream=true` blocked)
+  - `POST /ai/images/tasks` → `/v1/images/tasks` (forwards `Idempotency-Key`, attaches `callback_url` if unset)
+  - `POST /ai/audios/tasks` → `/v1/audios/tasks` (forwards `Idempotency-Key`, attaches `callback_url` if unset)
+  - `POST /ai/workflows/ecommerce-video/tasks` (`images` 1–7 HTTPS URLs, `duration` int `10..60`)
+  - `POST /ai/workflows/music-video/tasks` (`audio_url` HTTPS URL, optional `images` 1–20)
+  - `POST /ai/workflows/video-analysis/tasks` (`video_url` HTTPS URL, `prompt` non-empty)
+  - `POST /ai/effects/tasks` → `/v1/effects/tasks`
+  - `POST /ai/realtime/sessions` (`max_duration_seconds`: `15|60|300`, `allowed_origins`: 1–10 exact origins)
+  - `GET|DELETE /ai/realtime/sessions/:id`
+
 ---
 
 ## 5. Complete Error Code Reference
@@ -408,7 +443,7 @@ Cron scheduled() → poll()  [max 38 subrequests per run]
 ```
 
 - **Allowed video/last-frame download hosts (default):** `.piapi.ai`, `.theapi.app`, `.beatapi.io`, `.klingai.com`, `.cloudfront.net`, `.amazonaws.com`, `.r2.cloudflarestorage.com`, `.storage.googleapis.com` (overridable via `ALLOWED_VIDEO_HOSTS`).
-- **User cancellation:** There is **no** `POST /jobs/:id/cancel` or `DELETE /jobs/:id` endpoint. Once submitted, jobs run to completion even if the user closes the tab. If the **provider** returns `cancelled`/`canceled`, the worker calls `fail_job`.
+- **User cancellation:** Queued BeatAPI tasks can be cancelled via `POST /jobs/:id/cancel` (which calls `fail_job` to refund on `200`). Once a BeatAPI task leaves the queue (`409 task_not_queued`), or for PiAPI jobs (`400 cancel_unsupported`), it runs to completion even if the user closes the tab. If the **provider** returns `cancelled`/`canceled`, the worker calls `fail_job`.
 
 ---
 
@@ -571,6 +606,10 @@ All models: `images` max `2` (cannot combine with `reference_*`), prompt max `50
 | `ALLOW_ALL_MODELS` | `plain_text` | For 34 models | `"true"` (together with `ENABLE_MULTI_MODEL_RPC="true"`) to unlock all 34 live models instead of `kling-v4.5-preview` only |
 | `CREDITS_PER_USD` | `plain_text` | With multi-model RPC | Number between `50` and `10000` used to compute `cost = ceil(estimated_usd * CREDITS_PER_USD)` |
 | `MAX_VIDEO_MB` | `plain_text` | Optional | Overrides known-`Content-Length` generated video cap (`10`–`500` MB; default `100` MB) |
+| `BEATAPI_WEBHOOK_SECRET` | `secret_text` | For webhooks | HMAC-SHA256 secret used to verify `POST /webhook/beatapi` |
+| `BEATAPI_CALLBACK_URL` | `plain_text` | For webhooks | Public HTTPS URL attached as `callback_url` on BeatAPI tasks only (never PiAPI) |
+| `ENABLE_BEATAPI_EXTRAS` | `plain_text` | Optional | `"true"` to unlock paid `/ai/*` BeatAPI routes for authenticated users (default fail-closed) |
+| `DEPLOY_ADMIN_KEY` | `secret_text` | For admin ops | Protects `/admin/beatapi/*`, paid `/ai/*` bypass, and `server.ts` `/api/admin/deploy*` |
 
 ### Deploy Tooling & CLI (`scripts/deploy-worker.ts`)
 Required env vars for deploying (or in GitHub repo secrets for `.github/workflows/deploy-worker.yml`):
