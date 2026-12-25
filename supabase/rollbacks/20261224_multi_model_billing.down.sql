@@ -2,13 +2,14 @@
 -- Rollback: 20261224_multi_model_billing.down.sql
 -- STATUS: TEMPLATE — DO NOT RUN WITHOUT RECONCILING AGAINST LIVE DB FIRST.
 --
--- IMPORTANT BEFORE ROLLING BACK:
---   1. First unset ALLOW_ALL_MODELS and ENABLE_MULTI_MODEL_RPC on the Worker
+-- IMPORTANT BEFORE ROLLING BACK (see supabase/CUTOVER.md):
+--   1. Pause POST /jobs first so no caller hits a mismatched create_job signature.
+--   2. Unset ALLOW_ALL_MODELS and ENABLE_MULTI_MODEL_RPC on the Worker
 --      (and redeploy the legacy Worker code if needed).
---   2. Restore the EXACT live definitions of create_job, claim_running_batch,
---      fail_job, and finish_job that you saved from pg_get_functiondef()
---      BEFORE running the up migration.
---   3. Do NOT drop model/provider/params_json/estimated_usd columns unless
+--   3. Restore the EXACT live definitions of create_job, claim_running_batch,
+--      fail_job, and finish_job (plus any wallets/ledger/idem_key specifics)
+--      that you saved from pg_get_functiondef() BEFORE running the up migration.
+--   4. Do NOT drop model/provider/params_json/estimated_usd columns unless
 --      you are certain you will not need them for auditing already-created jobs.
 -- =============================================================================
 

@@ -2,37 +2,97 @@
 -- Migration: 20261224_multi_model_billing.sql
 -- STATUS: TEMPLATE — DO NOT RUN WITHOUT RECONCILING AGAINST LIVE DB FIRST.
 --
--- Why this is a template:
---   Live Supabase credentials were not available in the build environment.
---   Before executing, run the read-only inspection queries below in Supabase
---   SQL Editor and verify:
---     1. The exact live table & column storing user credits/balance
---        (placeholder below: public.wallets(user_id, balance)).
---     2. The exact live columns returned by claim_running_batch().
---     3. The exact live fail_job() / finish_job() ledger & status rules
---        (e.g. if your live DB inserts into a credit_ledger/transactions table).
---     4. Exact existing constraint names & legacy create_job overload args.
---     5. Any existing rows in public.jobs that predate model/provider columns.
+-- MANDATORY PRE-FLIGHT CHECK (read live definitions BEFORE replacing anything):
+--   Live Supabase credentials were not available in this environment.
+--   Before executing ANY statement below, run the read-only queries at the
+--   bottom of this header and verify the EXACT live definitions of:
+--     1. public.wallets      (table name, PK/user column, balance column, triggers, constraints)
+--     2. public.ledger       (table name, columns, amount sign convention, reason/type check/enum, triggers, unique indexes)
+--     3. public.jobs         (idem_key column & unique index, status values, cost column, triggers, constraints)
+--     4. public.fail_job     (exact signature, return type void vs boolean, status guards, refund/ledger logic)
+--     5. public.finish_job   (exact signature, return type void vs boolean, status guards, side effects)
+--     6. public.claim_running_batch (exact return columns, interval, lock clause)
+--     7. public.create_job   (exact legacy overload signature(s) to back up for rollback)
 --
--- READ-ONLY LIVE INSPECTION QUERIES (run first):
---   SELECT proname, pg_get_function_identity_arguments(p.oid) AS args,
+--   Save the outputs of pg_get_functiondef() so you can paste the exact live
+--   bodies into supabase/rollbacks/20261224_multi_model_billing.down.sql.
+--
+--   Follow supabase/CUTOVER.md to pause job creation between running this
+--   migration and enabling ENABLE_MULTI_MODEL_RPC / ALLOW_ALL_MODELS.
+--
+-- READ-ONLY LIVE INSPECTION QUERIES (run first in Supabase SQL Editor):
+--   -- 1) Live function definitions
+--   SELECT p.proname,
+--          pg_get_function_identity_arguments(p.oid) AS args,
+--          pg_get_function_result(p.oid) AS returns,
 --          pg_get_functiondef(p.oid) AS def
 --   FROM pg_proc p
 --   JOIN pg_namespace n ON n.oid = p.pronamespace
 --   WHERE n.nspname = 'public'
---     AND p.proname IN ('create_job', 'claim_running_batch', 'fail_job', 'finish_job', 'claim_job', 'set_task');
+--     AND p.proname IN (
+--       'create_job', 'claim_running_batch', 'fail_job', 'finish_job', 'claim_job', 'set_task'
+--     )
+--   ORDER BY p.proname;
 --
---   SELECT column_name, data_type, is_nullable, column_default
+--   -- 2) Live columns of jobs, wallets, and ledger
+--   SELECT table_name, column_name, data_type, is_nullable, column_default
 --   FROM information_schema.columns
---   WHERE table_schema = 'public' AND table_name = 'jobs'
---   ORDER BY ordinal_position;
+--   WHERE table_schema = 'public'
+--     AND table_name IN ('jobs', 'wallets', 'ledger')
+--   ORDER BY table_name, ordinal_position;
 --
---   SELECT conname, pg_get_constraintdef(oid) AS def
+--   -- 3) Live constraints on jobs, wallets, and ledger
+--   SELECT conrelid::regclass AS table_name, conname, contype, pg_get_constraintdef(oid) AS def
 --   FROM pg_constraint
---   WHERE conrelid = 'public.jobs'::regclass AND contype = 'c';
+--   WHERE conrelid IN (
+--     to_regclass('public.jobs'),
+--     to_regclass('public.wallets'),
+--     to_regclass('public.ledger')
+--   )
+--   ORDER BY table_name, contype, conname;
+--
+--   -- 4) Live indexes & triggers on jobs, wallets, and ledger
+--   SELECT tablename, indexname, indexdef
+--   FROM pg_indexes
+--   WHERE schemaname = 'public'
+--     AND tablename IN ('jobs', 'wallets', 'ledger')
+--   ORDER BY tablename, indexname;
+--
+--   SELECT event_object_table AS table_name, trigger_name, event_manipulation, action_statement
+--   FROM information_schema.triggers
+--   WHERE trigger_schema = 'public'
+--     AND event_object_table IN ('jobs', 'wallets', 'ledger')
+--   ORDER BY table_name, trigger_name;
 -- =============================================================================
 
 BEGIN;
+
+-- 0. Pre-flight guard: abort cleanly if live table/column names differ from template
+DO $$
+BEGIN
+  IF to_regclass('public.jobs') IS NULL THEN
+    RAISE EXCEPTION 'Pre-flight failed: public.jobs does not exist';
+  END IF;
+  IF to_regclass('public.wallets') IS NULL THEN
+    RAISE EXCEPTION 'Pre-flight failed: public.wallets does not exist (reconcile live balance table name)';
+  END IF;
+  IF to_regclass('public.ledger') IS NULL THEN
+    RAISE EXCEPTION 'Pre-flight failed: public.ledger does not exist (reconcile live ledger table name)';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'idem_key'
+  ) THEN
+    RAISE EXCEPTION 'Pre-flight failed: public.jobs.idem_key does not exist';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'cost'
+  ) THEN
+    RAISE EXCEPTION 'Pre-flight failed: public.jobs.cost does not exist';
+  END IF;
+END
+$$;
 
 -- 1. Add multi-model billing & routing columns to public.jobs
 ALTER TABLE public.jobs
@@ -64,8 +124,8 @@ CREATE INDEX IF NOT EXISTS jobs_sending_provider_idx
   ON public.jobs (status, provider, status_at, created_at)
   WHERE status = 'sending';
 
--- 3. Drop legacy CHECK constraints targeting mode/resolution/aspect_ratio/seconds/provider
---    (Inspect pg_constraint first if you want explicit DROP CONSTRAINT names instead.)
+-- 3. Drop legacy CHECK constraints targeting mode/resolution/aspect_ratio/seconds/provider/params_json
+--    NOTE: PostgreSQL POSIX ERE uses \y (NOT \b) for word boundaries.
 DO $$
 DECLARE
   r record;
@@ -76,7 +136,7 @@ BEGIN
     WHERE conrelid = 'public.jobs'::regclass
       AND contype = 'c'
       AND (
-        pg_get_constraintdef(oid) ~* '\b(mode|resolution|aspect_ratio|seconds|provider|params_json)\b'
+        pg_get_constraintdef(oid) ~* '\y(mode|resolution|aspect_ratio|seconds|provider|params_json)\y'
       )
   LOOP
     EXECUTE format('ALTER TABLE public.jobs DROP CONSTRAINT IF EXISTS %I', r.conname);
@@ -84,7 +144,12 @@ BEGIN
 END
 $$;
 
--- 4. Re-add CHECK constraints matching all 34 worker adapters exactly
+-- 4. Allow NULL on aspect_ratio/mode/generate_audio and re-add CHECK constraints matching all 34 worker adapters
+ALTER TABLE public.jobs
+  ALTER COLUMN aspect_ratio DROP NOT NULL,
+  ALTER COLUMN mode DROP NOT NULL,
+  ALTER COLUMN generate_audio DROP NOT NULL;
+
 ALTER TABLE public.jobs
   ADD CONSTRAINT jobs_mode_check CHECK (
     mode IS NULL OR mode IN (
@@ -129,7 +194,7 @@ BEGIN
 END
 $$;
 
--- 6. New create_job RPC (worker-computed cost, atomic debit, strict idempotency, service_role only)
+-- 6. New create_job RPC (worker-computed cost, atomic debit + debit ledger row, strict idempotency, service_role only)
 CREATE OR REPLACE FUNCTION public.create_job(
   p_user uuid,
   p_key text,
@@ -183,14 +248,14 @@ BEGIN
     RAISE EXCEPTION 'invalid_cost';
   END IF;
 
-  -- Serialize concurrent requests sharing (user_id, idempotency_key)
+  -- Serialize concurrent requests sharing (user_id, idem_key)
   PERFORM pg_advisory_xact_lock(hashtextextended(p_user::text || ':' || p_key, 0));
 
   SELECT *
     INTO v_existing
   FROM public.jobs
   WHERE user_id = p_user
-    AND idempotency_key = p_key -- RECONCILE: verify live column name (idempotency_key vs key)
+    AND idem_key = p_key
   LIMIT 1;
 
   IF FOUND THEN
@@ -212,7 +277,7 @@ BEGIN
     RETURN v_existing.id;
   END IF;
 
-  -- Atomic debit (RECONCILE: replace table/column names with your live balance table)
+  -- Atomic debit (RECONCILE: verify live public.wallets columns/constraints before running)
   UPDATE public.wallets
      SET balance = balance - p_cost
    WHERE user_id = p_user
@@ -224,7 +289,7 @@ BEGIN
 
   INSERT INTO public.jobs (
     user_id,
-    idempotency_key, -- RECONCILE: verify live column name
+    idem_key,
     prompt,
     seconds,
     resolution,
@@ -264,7 +329,19 @@ BEGIN
   )
   RETURNING id INTO v_new_id;
 
-  -- RECONCILE: if your live DB records a debit row in credit_ledger/transactions, insert it here.
+  -- Ledger debit entry (RECONCILE: verify live public.ledger columns, sign convention & reason check values)
+  INSERT INTO public.ledger (
+    user_id,
+    job_id,
+    amount,
+    reason
+  )
+  VALUES (
+    p_user,
+    v_new_id,
+    -p_cost,
+    'job_debit'
+  );
 
   RETURN v_new_id;
 END;
@@ -278,7 +355,8 @@ GRANT EXECUTE ON FUNCTION public.create_job(
 ) TO service_role;
 
 -- 7. Update claim_running_batch to return model, provider, params_json
---    (RECONCILE: verify exact live return columns & polling cadence/interval.)
+--    (RECONCILE: inspect live claim_running_batch() output first — preserve any extra columns,
+--     status filters, or polling interval your live function uses.)
 DROP FUNCTION IF EXISTS public.claim_running_batch(integer);
 
 CREATE OR REPLACE FUNCTION public.claim_running_batch(p_limit integer DEFAULT 4)
@@ -345,8 +423,12 @@ $$;
 REVOKE ALL ON FUNCTION public.claim_running_batch(integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.claim_running_batch(integer) TO service_role;
 
--- 8. Guarded idempotent fail_job (never double-refunds on repeated/concurrent calls)
---    RECONCILE: verify live balance table/column & ledger table before replacing live fail_job.
+-- 8. Guarded idempotent fail_job (never double-refunds on repeated/concurrent calls; writes refund ledger row)
+--    RECONCILE: inspect live fail_job() first — preserve any extra columns (e.g. error_code, updated_at),
+--    refund ledger schema, or void return type if callers depend on it.
+--    Note: DROP is required when changing return type from void -> boolean (otherwise Postgres raises 42P13).
+DROP FUNCTION IF EXISTS public.fail_job(uuid);
+
 CREATE OR REPLACE FUNCTION public.fail_job(p_job uuid)
 RETURNS boolean
 LANGUAGE plpgsql
@@ -377,11 +459,24 @@ BEGIN
    WHERE id = v_job.id;
 
   IF COALESCE(v_job.cost, 0) > 0 THEN
-    -- RECONCILE: replace table/column names with your live balance table
+    -- RECONCILE: verify live public.wallets columns/constraints
     UPDATE public.wallets
        SET balance = balance + v_job.cost
      WHERE user_id = v_job.user_id;
-    -- RECONCILE: if your live DB records a refund row in credit_ledger/transactions, insert it here.
+
+    -- Ledger refund entry (RECONCILE: verify live public.ledger columns, sign convention & reason check values)
+    INSERT INTO public.ledger (
+      user_id,
+      job_id,
+      amount,
+      reason
+    )
+    VALUES (
+      v_job.user_id,
+      v_job.id,
+      v_job.cost,
+      'job_refund'
+    );
   END IF;
 
   RETURN true;
@@ -392,6 +487,10 @@ REVOKE ALL ON FUNCTION public.fail_job(uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.fail_job(uuid) TO service_role;
 
 -- 9. Guarded idempotent finish_job (never finishes twice or overwrites failed/refunded job)
+--    RECONCILE: inspect live finish_job() first — preserve any extra columns, triggers, or return type.
+--    Note: DROP is required when changing return type from void -> boolean (otherwise Postgres raises 42P13).
+DROP FUNCTION IF EXISTS public.finish_job(uuid, text);
+
 CREATE OR REPLACE FUNCTION public.finish_job(p_job uuid, p_video_key text)
 RETURNS boolean
 LANGUAGE plpgsql
