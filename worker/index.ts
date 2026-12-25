@@ -14,7 +14,6 @@ import { authenticatedUserId, createSubrequestBudget, db, patchJobs, rpc } from 
 import { agoIso, corsHeaders, isAllowedVideoUrl, jsonResponse, parseSingleByteRange } from './core/http.ts';
 import {
   buildSignedInputUrl,
-  checkUploadRateLimit,
   handleServeInputFrame,
   handleUploadInputFrame,
   streamVideoToR2,
@@ -28,6 +27,7 @@ import {
   handlePublicCatalog,
   resolveBeatApiCallbackUrl,
   uploadToBeatApiFiles,
+  verifyAdminKey,
 } from './core/beatapi-platform.ts';
 import { handleBeatApiExtras } from './core/beatapi-extras.ts';
 import { handleTopup, handleVerifyTakaWebhook } from './core/payments.ts';
@@ -631,11 +631,8 @@ export default {
       if (req.method === 'POST' && pathname === '/webhook/beatapi') return await handleBeatApiWebhook(req, env);
       if (req.method === 'POST' && pathname === '/uploads') {
         if (searchParams.get('target') === 'beatapi') {
-          const uid = await authenticatedUserId(req, env);
-          if (!uid) return jsonResponse(env, { error: 'login' }, 401);
-          if (!checkUploadRateLimit(uid)) {
-            return jsonResponse(env, { error: 'rate_limited', message: 'Upload limit exceeded.' }, 429);
-          }
+          const auth = await verifyAdminKey(req, env);
+          if (!auth.ok) return jsonResponse(env, { error: auth.error }, auth.status);
           return await uploadToBeatApiFiles(req, env);
         }
         return await handleUploadInputFrame(req, env);

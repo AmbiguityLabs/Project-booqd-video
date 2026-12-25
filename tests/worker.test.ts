@@ -1968,20 +1968,81 @@ test('GET /models?live=true merges live availability/pricing and GET /catalog re
   );
 });
 
-test('POST /uploads?target=beatapi requires auth and relays file to BeatAPI /v1/files', async () => {
-  const env = makeEnv();
+test('POST /uploads?target=beatapi requires DEPLOY_ADMIN_KEY, checks Content-Length, rejects unknown bytes, and relays valid media', async () => {
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
 
+  // 503 when DEPLOY_ADMIN_KEY is not configured (even for a logged-in user)
+  const unsetRes = await worker.fetch(
+    new Request('https://api.example.com/uploads?target=beatapi', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'image/png' },
+      body: pngBytes,
+    }),
+    makeEnv({ DEPLOY_ADMIN_KEY: undefined, ENABLE_BEATAPI_EXTRAS: 'true' }),
+  );
+  assert.equal(unsetRes.status, 503);
+
+  const env = makeEnv({ DEPLOY_ADMIN_KEY: 'super-secret-admin', ENABLE_BEATAPI_EXTRAS: 'true' });
+
+  // Unauthenticated -> 401
   const unauthRes = await worker.fetch(
     new Request('https://api.example.com/uploads?target=beatapi', { method: 'POST', body: pngBytes }),
     env,
   );
   assert.equal(unauthRes.status, 401);
 
+  // Regular user JWT must be rejected (401 unauthorized), even with extras enabled
   await withMockFetch(
     (call) => {
       const authRes = authHandler(call.url, call.headers);
       if (authRes) return authRes;
+      return jsonRes({ error: 'beatapi_should_not_be_called', url: call.url }, 500);
+    },
+    async (calls) => {
+      const userRes = await worker.fetch(
+        new Request('https://api.example.com/uploads?target=beatapi', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'image/png' },
+          body: pngBytes,
+        }),
+        env,
+      );
+      assert.equal(userRes.status, 401);
+      assert.equal(((await userRes.json()) as { error: string }).error, 'unauthorized');
+      assert.equal(calls.some((c) => c.url.includes('beatapi.io')), false);
+    },
+  );
+
+  // Admin with unknown binary bytes -> 400 unsupported_media_type
+  const badBytesRes = await worker.fetch(
+    new Request('https://api.example.com/uploads?target=beatapi', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super-secret-admin', 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+    }),
+    env,
+  );
+  assert.equal(badBytesRes.status, 400);
+  assert.equal(((await badBytesRes.json()) as { error: string }).error, 'unsupported_media_type');
+
+  // Admin with oversized declared Content-Length -> 413 media_too_large before buffering
+  const tooLargeRes = await worker.fetch(
+    new Request('https://api.example.com/uploads?target=beatapi', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer super-secret-admin',
+        'Content-Type': 'video/mp4',
+        'Content-Length': String(120 * 1024 * 1024),
+      },
+      body: pngBytes,
+    }),
+    env,
+  );
+  assert.equal(tooLargeRes.status, 413);
+
+  // Admin with valid PNG -> relays to BeatAPI /v1/files
+  await withMockFetch(
+    (call) => {
       if (call.url === 'https://api.beatapi.io/v1/files') {
         return jsonRes({ data: { id: 'file_123', url: 'https://cdn.beatapi.io/files/file_123.png' } });
       }
@@ -1991,7 +2052,7 @@ test('POST /uploads?target=beatapi requires auth and relays file to BeatAPI /v1/
       const res = await worker.fetch(
         new Request('https://api.example.com/uploads?target=beatapi', {
           method: 'POST',
-          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'image/png' },
+          headers: { Authorization: 'Bearer super-secret-admin', 'Content-Type': 'image/png' },
           body: pngBytes,
         }),
         env,
@@ -2049,7 +2110,7 @@ test('/admin/beatapi/* enforces DEPLOY_ADMIN_KEY (503 unset, 401 wrong, 200 vali
   );
 });
 
-test('/ai/* fails closed when flag off, allows *-free text for JWT users, and validates all BeatAPI extra specs', async () => {
+test('/ai/* blocks unbilled non-admin paid & realtime access, allows *-free text for JWT users, and validates specs for admin', async () => {
   const lockedEnv = makeEnv({ ENABLE_BEATAPI_EXTRAS: 'false' });
 
   await withMockFetch(
@@ -2097,20 +2158,54 @@ test('/ai/* fails closed when flag off, allows *-free text for JWT users, and va
     },
   );
 
-  const openEnv = makeEnv({ ENABLE_BEATAPI_EXTRAS: 'true' });
+  const openEnv = makeEnv({ ENABLE_BEATAPI_EXTRAS: 'true', DEPLOY_ADMIN_KEY: 'super-secret-admin' });
+
+  // Non-admin JWT users are STILL blocked from paid routes and realtime session read/delete even when flag is true
   await withMockFetch(
     (call) => {
       const authRes = authHandler(call.url, call.headers);
       if (authRes) return authRes;
-      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
-      return jsonRes({ data: { id: 'ok_1' } });
+      return jsonRes({ error: 'beatapi_must_not_be_called', url: call.url }, 500);
     },
+    async (calls) => {
+      for (const req of [
+        new Request('https://api.example.com/ai/images/tasks', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'flux-2', prompt: 'cat' }),
+        }),
+        new Request('https://api.example.com/ai/realtime/sessions', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ max_duration_seconds: 60, allowed_origins: ['https://app.example.com'] }),
+        }),
+        new Request('https://api.example.com/ai/realtime/sessions/sess_123', {
+          method: 'GET',
+          headers: { Authorization: 'Bearer user-b-token' },
+        }),
+        new Request('https://api.example.com/ai/realtime/sessions/sess_123', {
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer user-b-token' },
+        }),
+      ]) {
+        const res = await worker.fetch(req, openEnv);
+        assert.equal(res.status, 403);
+        assert.equal(((await res.json()) as { error: string }).error, 'billing_required');
+      }
+      assert.equal(calls.some((c) => c.url.includes('beatapi.io')), false);
+    },
+  );
+
+  // Admin callers pass auth and enforce full BeatAPI extra spec validation + no-store on realtime responses
+  await withMockFetch(
+    () => jsonRes({ data: { id: 'ok_1' } }),
     async () => {
+      const adminHeaders = { Authorization: 'Bearer super-secret-admin', 'Content-Type': 'application/json' };
       const postAi = (path: string, body: unknown) =>
         worker.fetch(
           new Request(`https://api.example.com/ai/${path}`, {
             method: 'POST',
-            headers: { Authorization: 'Bearer user-a-token', 'Content-Type': 'application/json' },
+            headers: adminHeaders,
             body: JSON.stringify(body),
           }),
           openEnv,
@@ -2136,6 +2231,10 @@ test('/ai/* fails closed when flag off, allows *-free text for JWT users, and va
         200,
       );
       assert.equal(
+        (await postAi('workflows/ecommerce-video/tasks', { images: ['https://example.com/p.jpg'], duration: 15, callback_url: 'http://127.0.0.1/hook' })).status,
+        400,
+      );
+      assert.equal(
         (await postAi('workflows/music-video/tasks', { audio_url: 'https://example.com/song.mp3' })).status,
         200,
       );
@@ -2148,10 +2247,21 @@ test('/ai/* fails closed when flag off, allows *-free text for JWT users, and va
         (await postAi('realtime/sessions', { max_duration_seconds: 30, allowed_origins: ['https://app.example.com'] })).status,
         400,
       );
-      assert.equal(
-        (await postAi('realtime/sessions', { max_duration_seconds: 60, allowed_origins: ['https://app.example.com'] })).status,
-        200,
+      const rtCreate = await postAi('realtime/sessions', {
+        max_duration_seconds: 60,
+        allowed_origins: ['https://app.example.com'],
+      });
+      assert.equal(rtCreate.status, 200);
+      assert.equal(rtCreate.headers.get('Cache-Control'), 'no-store');
+      const rtGet = await worker.fetch(
+        new Request('https://api.example.com/ai/realtime/sessions/sess_123', {
+          method: 'GET',
+          headers: { Authorization: 'Bearer super-secret-admin' },
+        }),
+        openEnv,
       );
+      assert.equal(rtGet.status, 200);
+      assert.equal(rtGet.headers.get('Cache-Control'), 'no-store');
     },
   );
 });

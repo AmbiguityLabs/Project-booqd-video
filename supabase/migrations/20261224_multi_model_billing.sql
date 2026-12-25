@@ -17,8 +17,10 @@
 --   Save the outputs of pg_get_functiondef() so you can paste the exact live
 --   bodies into supabase/rollbacks/20261224_multi_model_billing.down.sql.
 --
---   Follow supabase/CUTOVER.md to pause job creation between running this
---   migration and enabling ENABLE_MULTI_MODEL_RPC / ALLOW_ALL_MODELS.
+--   Compare your live database against supabase/schema.sql (the verified
+--   baseline schema in this repo) and follow supabase/CUTOVER.md to pause job
+--   creation between running this migration and enabling ENABLE_MULTI_MODEL_RPC
+--   / ALLOW_ALL_MODELS.
 --
 -- READ-ONLY LIVE INSPECTION QUERIES (run first in Supabase SQL Editor):
 --   -- 1) Live function definitions

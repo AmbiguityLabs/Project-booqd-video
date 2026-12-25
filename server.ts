@@ -11,6 +11,14 @@ import type { Env, R2BucketLike, R2ObjectLike } from './worker/types.ts';
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
+if (process.env.NODE_ENV === 'production' && process.env.ALLOW_IN_MEMORY_STORAGE !== 'true') {
+  console.error(
+    'Refusing to start server.ts in production: it uses ephemeral in-memory storage (R2 stub) and does not run cron polling. ' +
+      'Deploy worker/index.ts to Cloudflare Workers instead, or set ALLOW_IN_MEMORY_STORAGE=true only for non-persistent testing.',
+  );
+  process.exit(1);
+}
+
 function verifyDeployAdminAuth(req: ExpressRequest, res: ExpressResponse): boolean {
   const configuredKey = process.env.DEPLOY_ADMIN_KEY?.trim() || '';
   if (!configuredKey) {
@@ -151,11 +159,13 @@ app.get(['/', '/health', '/api/health'], (_req, res) => {
   res.json({
     ok: true,
     service: 'beatapi-worker-backend',
+    storage: 'in-memory-ephemeral',
+    productionReady: false,
     models: listAdapters().length,
     routes: [
       'GET /models (?live=true)',
       'GET /catalog',
-      'POST /uploads (?target=beatapi)',
+      'POST /uploads (JWT -> R2; ?target=beatapi requires DEPLOY_ADMIN_KEY)',
       'GET /inputs/:userId/:file',
       'POST /jobs',
       'POST /jobs/:id/cancel',
@@ -165,7 +175,7 @@ app.get(['/', '/health', '/api/health'], (_req, res) => {
       'POST /webhook/verifytaka',
       'POST /webhook/beatapi',
       'GET|POST|DELETE /admin/beatapi/* (DEPLOY_ADMIN_KEY)',
-      'POST|GET|DELETE /ai/* (ENABLE_BEATAPI_EXTRAS or DEPLOY_ADMIN_KEY; *-free text open to JWT users)',
+      'POST|GET|DELETE /ai/* (DEPLOY_ADMIN_KEY; *-free text open to JWT users)',
       'GET /health',
       'GET /api/admin/deploy/status (DEPLOY_ADMIN_KEY)',
       'POST /api/admin/deploy (DEPLOY_ADMIN_KEY)',
@@ -268,5 +278,8 @@ app.all('*', async (req: ExpressRequest, res: ExpressResponse) => {
 });
 
 app.listen(PORT, HOST, () => {
+  console.warn(
+    '[WARN] server.ts uses ephemeral in-memory storage (R2 stub) and does not run scheduled cron polling. Deploy worker/index.ts to Cloudflare Workers for production.',
+  );
   console.log(`Backend server running on http://${HOST}:${PORT}`);
 });

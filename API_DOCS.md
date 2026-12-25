@@ -47,11 +47,11 @@ This document covers **every route, header, field, enum, limit, pricing formula,
 | `GET /`, `/health`, `/api/health` | None (`server.ts` only) | — |
 | `GET /catalog` | None (Public) | — (live BeatAPI catalog, 5-min cache) |
 | `POST /jobs/:id/cancel` | Supabase User JWT | `Authorization: Bearer <access_token>` (owner only, BeatAPI queued only) |
-| `POST /uploads?target=beatapi` | Supabase User JWT | `Authorization: Bearer <access_token>` (relays to BeatAPI `/v1/files`) |
+| `POST /uploads?target=beatapi` | Deploy Admin Key | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` (relays validated media to BeatAPI `/v1/files`) |
 | `POST /webhook/beatapi` | HMAC Header Signature | `x-beatapi-timestamp` + `x-beatapi-signature` (`BEATAPI_WEBHOOK_SECRET`) |
 | `GET\|POST\|DELETE /admin/beatapi/*` | Deploy Admin Key | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` |
 | `POST /ai/text` (`*-free` models) | Supabase User JWT or Admin Key | Free models open to JWT users (rate-limited); paid models require Admin Key |
-| `POST\|GET\|DELETE /ai/*` | JWT (`ENABLE_BEATAPI_EXTRAS="true"`) or Admin Key | Fail-closed `403 extras_disabled` unless enabled |
+| `POST\|GET\|DELETE /ai/*` | Deploy Admin Key | Non-admin callers fail closed (`403 extras_disabled` when flag off, `403 billing_required` when flag on without per-endpoint billing & owner checks) |
 | `GET /api/admin/deploy/status` | Deploy Admin Key (`server.ts` only) | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` |
 | `POST /api/admin/deploy` | Deploy Admin Key (`server.ts` only) | `Authorization: Bearer <DEPLOY_ADMIN_KEY>` or `X-Deploy-Key` |
 
@@ -343,7 +343,7 @@ Receives payment confirmation webhooks from VerifyTaka.
 - **`GET /catalog`:** Public read-only BeatAPI catalog (`media_type=video|image|audio`, or full summary of video, image, audio, workflows, text models incl. `-free`, effects; add `?pricing=true` to include live pricing groups).
 - **`POST /webhook/beatapi`:** Verifies `x-beatapi-signature` (64-char hex HMAC-SHA256 over `${x-beatapi-timestamp}.${rawBody}` with `BEATAPI_WEBHOOK_SECRET`), rejects timestamps outside 300s, deduplicates settled event `id`s, logs BeatAPI `usage.*` (`credits_reserved`, `credits_charged`, `credits_settled`, `credits_refunded`, `billable_duration_seconds`), streams video/MOV + optional last frame to R2, and calls `finish_job`/`fail_job`. Configure `BEATAPI_CALLBACK_URL` to auto-attach `callback_url` to BeatAPI tasks only (never PiAPI).
 - **`POST /jobs/:id/cancel`:** Cancels a queued BeatAPI task owned by the caller via `POST /v1/tasks/{task_id}/cancel`. Returns `200` + calls `fail_job` (refund path) on success, `409 task_not_queued` if already running/finished, `404 not_found` for wrong owner, or `400 cancel_unsupported` for PiAPI jobs.
-- **`POST /uploads?target=beatapi`:** Authenticated, rate-limited relay to BeatAPI `POST /v1/files` (video up to `100 MB`, other media up to `50 MB`, retained ≥72h; note Express wrapper raw limit is `28 MB` locally).
+- **`POST /uploads?target=beatapi`:** Admin-only (`DEPLOY_ADMIN_KEY`; `503 admin_disabled` if unset) relay to BeatAPI `POST /v1/files` (checks `Content-Length` upfront, requires recognized media magic bytes; video up to `100 MB`, other media up to `50 MB`, retained ≥72h; Express wrapper raw limit is `28 MB` locally).
 - **`/admin/beatapi/*` (`DEPLOY_ADMIN_KEY` required; `503 admin_disabled` if unset):**
   - `GET /admin/beatapi/usage?period=24h|7d|30d|all`
   - `GET /admin/beatapi/account`
@@ -352,7 +352,7 @@ Receives payment confirmation webhooks from VerifyTaka.
   - `POST /admin/beatapi/tasks/:taskId/cancel`
   - `GET /admin/beatapi/webhooks/secret`
   - `GET /admin/beatapi/webhooks`, `POST /admin/beatapi/webhooks` (`url` public HTTPS ≤2048 chars), `DELETE /admin/beatapi/webhooks/:id`
-- **`/ai/*` (fail-closed `403 extras_disabled` unless `ENABLE_BEATAPI_EXTRAS="true"` or valid `DEPLOY_ADMIN_KEY`; `*-free` text models open to JWT users with rate limiting):**
+- **`/ai/*` (admin-only `DEPLOY_ADMIN_KEY` for paid routes and realtime sessions; `*-free` text models open to JWT users with rate limiting; non-admin callers get `403 extras_disabled` when flag off or `403 billing_required` when flag on without billing & ownership checks):**
   - `POST /ai/moderations` → `/v1/moderations` (string or array with ≤4 public HTTPS `image_url` items)
   - `POST /ai/decisions` → `/v1/decisions` (`jev-1.14` / `jev-1.13` only; blocks retired `*-free`; question types `noul|choice|score|box`; optional `images` 1–10 HTTPS URLs)
   - `POST /ai/text` → `/v1/chat/completions` (non-admin allowlist: `glm-5.3-flash-free`, `deepseek-v4.1-flash-free`, `hy4.1-flash-free`, `kimi-k3.2-flash-free`; `stream=true` blocked)
@@ -632,30 +632,35 @@ npm run deploy:worker -- --hard-delete          # Delete old script first (Cloud
 
 ## 9. Required Supabase Tables & RPCs
 
-Your Worker expects these Supabase REST tables and RPC functions to exist:
+The complete baseline PostgreSQL/Supabase schema and payment-safe RPC definitions live in **`supabase/schema.sql`** (tested on real PostgreSQL via `npm run test:db`). Compare live databases against `supabase/schema.sql` before applying `supabase/migrations/20261224_multi_model_billing.sql` (follow `supabase/CUTOVER.md`).
 
 - **Tables:**
-  - `jobs`: `id`, `user_id`, `prompt`, `seconds`, `resolution`, `mode`, `aspect_ratio`, `start_image_key`, `end_image_key`, `generate_audio`, `provider_task_id`, `status`, `status_at`, `video_key`, `cost`, `review_reason`, `last_checked_at`, `created_at` *(plus recommended: `model`, `provider`, `params_json`)*
-  - `payment_reviews`: `order_id`, `trx_id`, `amount`, `reason` (unique constraint on `(trx_id, reason)`)
-- **RPC Functions:**
+  - `wallets`: `user_id`, `balance`, `updated_at`
+  - `orders`: `id`, `user_id`, `bdt`, `credits`, `status`, `trx_id` (unique), `failure_reason`, `created_at`, `settled_at`
+  - `payment_reviews`: `id`, `order_id`, `trx_id`, `amount`, `reason`, `created_at` (unique constraint on `(trx_id, reason)`)
+  - `jobs`: `id`, `user_id`, `idem_key`, `prompt`, `seconds`, `resolution`, `mode`, `aspect_ratio`, `start_image_key`, `end_image_key`, `generate_audio`, `provider_task_id`, `status`, `status_at`, `video_key`, `cost`, `review_reason`, `last_checked_at`, `created_at`, `model`, `provider`, `params_json`, `estimated_usd`
+  - `ledger`: `id`, `user_id`, `job_id`, `order_id`, `amount`, `reason`, `created_at` (partial unique indexes guarantee one `topup`/order, one `job_debit`/job, one `job_refund`/job)
+  - `rate_limits`: `user_id`, `bucket`, `window_start`, `hits`
+  - `realtime_sessions`: `session_id`, `user_id`, `max_duration_seconds`, `created_at` (owner-binding table for future per-user realtime session access)
+- **RPC Functions (`service_role` only, `SECURITY DEFINER`, fixed `search_path`):**
   - `hit_job_create(p_user)` → `boolean`
-  - `create_job(p_user, p_key, p_prompt, p_seconds, p_res, p_mode, p_aspect_ratio, p_start_image_key, p_end_image_key, p_generate_audio)` → `uuid` *(errors may include `no_balance` or `key_reused`)*
-  - `claim_job(p_job)` → `boolean`
-  - `set_task(p_job, p_task)` → `void`
-  - `fail_job(p_job)` → `void`
-  - `finish_job(p_job, p_video_key)` → `void`
-  - `claim_running_batch(p_limit)` → `JobRow[]`
   - `hit_topup(p_user)` → `boolean`
   - `create_order(p_user, p_bdt)` → `uuid`
-  - `settle_order(p_order, p_trx, p_bdt)` → `void`
-  - `fail_order(p_order, p_reason)` → `void` *(optional; called when `USE_FAIL_ORDER_RPC="true"`)*
+  - `settle_order(p_order, p_trx, p_bdt)` → `boolean`
+  - `fail_order(p_order, p_reason)` → `boolean`
+  - `create_job(...)` → `uuid` (15-arg multi-model signature)
+  - `claim_job(p_job)` → `boolean`
+  - `set_task(p_job, p_task)` → `boolean`
+  - `claim_running_batch(p_limit)` → `JobRow[]`
+  - `fail_job(p_job)` → `boolean`
+  - `finish_job(p_job, p_video_key)` → `boolean`
 
 ---
 
 ## 10. Current Code Caveats to Know Before Scaling
 
-1. **Multi-model persistence requires `ENABLE_MULTI_MODEL_RPC="true"`:** Apply `supabase/migrations/20261224_multi_model_billing.sql` first, then set `ENABLE_MULTI_MODEL_RPC="true"`, `CREDITS_PER_USD`, and `ALLOW_ALL_MODELS="true"` so `create_job`, `GET /jobs/:id`, and `poll()` persist and reload `model`, `provider`, and `params_json` across all 34 live models (without those flags, only `kling-v4.5-preview` is enabled).
+1. **Multi-model persistence requires `ENABLE_MULTI_MODEL_RPC="true"`:** Reconcile your live database against `supabase/schema.sql`, apply `supabase/migrations/20261224_multi_model_billing.sql` per `supabase/CUTOVER.md`, then set `ENABLE_MULTI_MODEL_RPC="true"`, `CREDITS_PER_USD`, and `ALLOW_ALL_MODELS="true"`.
 2. **Default `API_BASE_URL` is `https://video.boooqd.com`:** Set `API_BASE_URL` on Worker `e` if your Worker serves from a different domain, otherwise signed input frame URLs will point to the wrong host.
 3. **Separate secrets & webhook age check:** Set a dedicated `INPUT_SIGNING_SECRET` and `REQUIRE_WEBHOOK_TIMESTAMP="true"` in production.
 4. **No browser `<video>` auth header:** Because native `<video src="...">` cannot attach `Authorization: Bearer`, fetch `GET /videos/:id` in JS and bind a Blob URL (or serve via a short-lived signed URL route if you need progressive streaming).
-5. **`server.ts` is for local testing/admin deploy:** It uses an in-memory R2 stub and does not run `poll()`. Always deploy `worker/index.ts` to Cloudflare Workers for persistent R2 storage and automated cron polling.
+5. **`server.ts` is blocked in production:** It uses an in-memory R2 stub and does not run `poll()`, and refuses to boot when `NODE_ENV=production` (unless `ALLOW_IN_MEMORY_STORAGE=true` is explicitly set for non-persistent testing). Always deploy `worker/index.ts` to Cloudflare Workers for persistent R2 storage and automated cron polling.

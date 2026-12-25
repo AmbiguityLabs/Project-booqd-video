@@ -330,6 +330,11 @@ export async function uploadToBeatApiFiles(req: Request, env: Env): Promise<Resp
     return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
   }
 
+  const declaredLen = Number(req.headers.get('Content-Length'));
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_BEATAPI_FILE_VIDEO_BYTES + 128_000) {
+    return jsonResponse(env, { error: 'media_too_large' }, 413);
+  }
+
   let fileBytes: Uint8Array;
   let filename = 'upload.bin';
   let mime = 'application/octet-stream';
@@ -355,12 +360,11 @@ export async function uploadToBeatApiFiles(req: Request, env: Env): Promise<Resp
   if (fileBytes.byteLength === 0) return jsonResponse(env, { error: 'empty_file' }, 400);
 
   const detected = detectMediaFormat(fileBytes);
-  const maxBytes = detected?.kind === 'video' ? MAX_BEATAPI_FILE_VIDEO_BYTES : MAX_BEATAPI_FILE_OTHER_BYTES;
+  if (!detected) return jsonResponse(env, { error: 'unsupported_media_type' }, 400);
+  const maxBytes = detected.kind === 'video' ? MAX_BEATAPI_FILE_VIDEO_BYTES : MAX_BEATAPI_FILE_OTHER_BYTES;
   if (fileBytes.byteLength > maxBytes) return jsonResponse(env, { error: 'media_too_large' }, 413);
-  if (detected) {
-    mime = detected.mime;
-    if (filename === 'upload.bin') filename = `upload.${detected.ext}`;
-  }
+  mime = detected.mime;
+  if (filename === 'upload.bin') filename = `upload.${detected.ext}`;
 
   const outForm = new FormData();
   outForm.append('file', new Blob([fileBytes as BlobPart], { type: mime }), filename);

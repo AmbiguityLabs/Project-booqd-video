@@ -22,13 +22,19 @@ import { resolveBeatApiCallbackUrl, verifyAdminKey } from './beatapi-platform.ts
  *  - POST /ai/realtime/sessions              -> POST /v1/realtime/sessions (15|60|300s, 1-10 allowed_origins)
  *  - GET|DELETE /ai/realtime/sessions/:id    -> GET|DELETE /v1/realtime/sessions/:id
  *
- * Paid routes fail closed (`403 extras_disabled`) unless ENABLE_BEATAPI_EXTRAS="true" OR caller presents valid DEPLOY_ADMIN_KEY.
- * Free text models (`*-free`) are safe for authenticated users at zero per-token cost (rate limited via hit_job_create).
+ * Security model:
+ *  - Admin callers presenting a valid DEPLOY_ADMIN_KEY may access all /ai/* routes.
+ *  - Authenticated JWT users may ONLY call POST /ai/text with zero-cost FREE_TEXT_MODELS (*-free), rate-limited via hit_job_create.
+ *  - All paid /ai/* routes and realtime sessions fail closed for non-admin users:
+ *      * 403 extras_disabled when ENABLE_BEATAPI_EXTRAS !== "true"
+ *      * 403 billing_required when ENABLE_BEATAPI_EXTRAS === "true" (prevents unbilled BeatAPI spend and
+ *        cross-user realtime session read/delete until per-endpoint credit debiting and realtime_sessions ownership checks are wired).
  */
 
 const VALID_DECISION_MODELS = new Set(['jev-1.14', 'jev-1.13']);
 const VALID_REALTIME_DURATIONS = new Set([15, 60, 300]);
 const VALID_QUESTION_TYPES = new Set(['noul', 'choice', 'score', 'box']);
+const REALTIME_SESSION_ID_RE = /^realtime\/sessions\/([A-Za-z0-9_-]{1,128})$/;
 
 function buildHeaders(env: Env, req: Request, includeIdempotency = false): Record<string, string> {
   const headers: Record<string, string> = {
@@ -48,6 +54,11 @@ function attachCallbackUrl(body: Record<string, unknown>, env: Env): Record<stri
   return cb ? { ...body, callback_url: cb } : body;
 }
 
+function validateOptionalCallbackUrl(body: Record<string, unknown>): boolean {
+  if (body.callback_url === undefined) return true;
+  return isPublicHttpsUrl(body.callback_url) && String(body.callback_url).length <= 2048;
+}
+
 async function authorizeExtras(
   req: Request,
   env: Env,
@@ -61,14 +72,31 @@ async function authorizeExtras(
   const uid = await authenticatedUserId(req, env);
   if (!uid) return { ok: false, res: jsonResponse(env, { error: 'login' }, 401) };
 
-  if (!allowFreeUserWithoutFlag && !isBeatApiExtrasEnabled(env)) {
+  if (!allowFreeUserWithoutFlag) {
+    if (!isBeatApiExtrasEnabled(env)) {
+      return {
+        ok: false,
+        res: jsonResponse(
+          env,
+          {
+            error: 'extras_disabled',
+            message: 'Set ENABLE_BEATAPI_EXTRAS="true" (or pass DEPLOY_ADMIN_KEY) to enable BeatAPI extra endpoints.',
+          },
+          403,
+        ),
+      };
+    }
+
+    // Never proxy paid BeatAPI endpoints or shared realtime session IDs for non-admin JWT users without
+    // server-side credit charging and owner verification (see public.realtime_sessions in supabase/schema.sql).
     return {
       ok: false,
       res: jsonResponse(
         env,
         {
-          error: 'extras_disabled',
-          message: 'Set ENABLE_BEATAPI_EXTRAS="true" (or pass DEPLOY_ADMIN_KEY) to enable BeatAPI extra endpoints.',
+          error: 'billing_required',
+          message:
+            'Paid /ai/* routes and realtime sessions are admin-only (DEPLOY_ADMIN_KEY) until per-endpoint credit billing and owner verification are configured.',
         },
         403,
       ),
@@ -239,6 +267,9 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
     if (typeof body.duration !== 'number' || !Number.isInteger(body.duration) || body.duration < 10 || body.duration > 60) {
       return jsonResponse(env, { error: 'input', message: 'duration must be integer 10-60' }, 400);
     }
+    if (!validateOptionalCallbackUrl(body)) {
+      return jsonResponse(env, { error: 'input', message: 'callback_url must be a public HTTPS URL (max 2048 chars)' }, 400);
+    }
     const res = await fetch(`${base}/ecommerce-video/tasks`, {
       method: 'POST',
       headers: buildHeaders(env, req, true),
@@ -255,6 +286,9 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
     }
     if (body.images !== undefined && !validateUrlList(body.images, 1, 20)) {
       return jsonResponse(env, { error: 'input', message: 'images must be public HTTPS URLs' }, 400);
+    }
+    if (!validateOptionalCallbackUrl(body)) {
+      return jsonResponse(env, { error: 'input', message: 'callback_url must be a public HTTPS URL (max 2048 chars)' }, 400);
     }
     const res = await fetch(`${base}/music-video/tasks`, {
       method: 'POST',
@@ -273,6 +307,9 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
     if (typeof body.prompt !== 'string' || !body.prompt.trim()) {
       return jsonResponse(env, { error: 'input', message: 'prompt is required' }, 400);
     }
+    if (!validateOptionalCallbackUrl(body)) {
+      return jsonResponse(env, { error: 'input', message: 'callback_url must be a public HTTPS URL (max 2048 chars)' }, 400);
+    }
     const res = await fetch(`${base}/video-analysis/tasks`, {
       method: 'POST',
       headers: buildHeaders(env, req, true),
@@ -287,6 +324,9 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return jsonResponse(env, { error: 'input', message: 'JSON object body required' }, 400);
     }
+    if (!validateOptionalCallbackUrl(body)) {
+      return jsonResponse(env, { error: 'input', message: 'callback_url must be a public HTTPS URL (max 2048 chars)' }, 400);
+    }
     const res = await fetch(`${base}/effects/tasks`, {
       method: 'POST',
       headers: buildHeaders(env, req, true),
@@ -295,7 +335,7 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
     return jsonResponse(env, await res.json().catch(() => null), res.status);
   }
 
-  // 10) Realtime API (POST/GET/DELETE /v1/realtime/sessions)
+  // 10) Realtime API (POST/GET/DELETE /v1/realtime/sessions) — admin-only until per-user billing & ownership lookup exist.
   if (req.method === 'POST' && subPath === 'realtime/sessions') {
     const body = (await req.json().catch(() => null)) as {
       max_duration_seconds?: unknown;
@@ -318,16 +358,16 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
       headers: buildHeaders(env, req),
       body: JSON.stringify(body),
     });
-    return jsonResponse(env, await res.json().catch(() => null), res.status);
+    return jsonResponse(env, await res.json().catch(() => null), res.status, { 'Cache-Control': 'no-store' });
   }
 
-  const rtMatch = subPath.match(/^realtime\/sessions\/([A-Za-z0-9_-]+)$/);
+  const rtMatch = subPath.match(REALTIME_SESSION_ID_RE);
   if (rtMatch && (req.method === 'GET' || req.method === 'DELETE')) {
     const res = await fetch(`${base}/realtime/sessions/${encodeURIComponent(rtMatch[1])}`, {
       method: req.method,
       headers: buildHeaders(env, req),
     });
-    return jsonResponse(env, await res.json().catch(() => null), res.status);
+    return jsonResponse(env, await res.json().catch(() => null), res.status, { 'Cache-Control': 'no-store' });
   }
 
   return jsonResponse(env, { error: 'not_found' }, 404);
