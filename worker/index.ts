@@ -4,6 +4,8 @@ import {
   STRICT_UUID_RE,
   TERMINAL_FAIL_STATUSES,
   getBeatApiBaseUrl,
+  isModelEnabled,
+  isMultiModelRpcEnabled,
 } from './core/config.ts';
 import { authenticatedUserId, createSubrequestBudget, db, patchJobs, rpc } from './core/db.ts';
 import { agoIso, corsHeaders, isAllowedVideoUrl, jsonResponse, parseSingleByteRange } from './core/http.ts';
@@ -20,7 +22,22 @@ import type { Env, JobRow, RawJobInput, SubrequestBudget } from './types.ts';
 async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestBudget | null = null): Promise<void> {
   if (!retry && !(await rpc<boolean>(env, 'claim_job', { p_job: job.id }, budget))) return;
 
-  const modelId = job.model || 'kling-v4.5-preview';
+  // Never silently turn an unknown/missing model row into kling-v4.5-preview 1080p (16x cost blow-up).
+  let modelId = typeof job.model === 'string' && job.model.trim() ? job.model.trim() : '';
+  if (!modelId) {
+    if (!isMultiModelRpcEnabled(env) && (job.resolution === '480p' || job.resolution === '1080p')) {
+      modelId = 'kling-v4.5-preview';
+    } else {
+      console.log('missing model in sendJob (manual review)', job.id, job.resolution);
+      await patchJobs(
+        env,
+        `id=eq.${job.id}&review_reason=is.null`,
+        { review_reason: 'missing_model' },
+        budget,
+      ).catch(() => {});
+      return;
+    }
+  }
   const adapter = getAdapter(modelId);
   if (!adapter) {
     console.log('unsupported model in sendJob', job.id, modelId);
@@ -91,6 +108,7 @@ async function handleListModels(env: Env): Promise<Response> {
     id: a.id,
     family: a.family,
     name: a.displayName,
+    enabled: isModelEnabled(env, a.id),
     providers: a.providers,
     default_provider: a.defaultProvider,
     input_modes: a.inputModes,
@@ -123,11 +141,54 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     return jsonResponse(env, { error: 'unsupported_model', message: `Model "${modelId}" is not enabled yet.` }, 400);
   }
 
+  if (!isModelEnabled(env, modelId)) {
+    return jsonResponse(
+      env,
+      {
+        error: 'model_disabled',
+        message: `Model "${modelId}" is temporarily disabled until multi-model billing migration is enabled (ENABLE_MULTI_MODEL_RPC=true & ALLOW_ALL_MODELS=true).`,
+      },
+      403,
+    );
+  }
+
   const validation = adapter.validate({ ...body, model: modelId });
   if (!validation.ok) {
     return jsonResponse(env, { error: validation.error, message: validation.message }, 400);
   }
   const spec = validation.spec;
+
+  // For draft -> final jobs, never guess 5s: look up the real draft job duration owned by this user.
+  if (typeof spec.params.draft_task_id === 'string' && spec.params.draft_task_id) {
+    const draftTaskId = spec.params.draft_task_id;
+    const [draftJob] = await db<JobRow[]>(
+      env,
+      `jobs?provider_task_id=eq.${encodeURIComponent(draftTaskId)}&user_id=eq.${uid}&select=id,seconds,status,model`,
+    );
+    if (!draftJob || draftJob.status !== 'done') {
+      return jsonResponse(
+        env,
+        { error: 'draft_not_found', message: 'Completed draft job not found for this user.' },
+        400,
+      );
+    }
+    const realSeconds = Number.isInteger(draftJob.seconds) && draftJob.seconds > 0 ? draftJob.seconds : 0;
+    if (!realSeconds) {
+      return jsonResponse(env, { error: 'input', message: 'Draft job duration is missing.' }, 400);
+    }
+    const perSec =
+      spec.model === 'kling-v4.5-preview'
+        ? 0.1576
+        : spec.model === 'seedance-2.5'
+          ? spec.resolution === '4K'
+            ? 6.612759 / 8
+            : 3.869168 / 8
+          : 0;
+    spec.seconds = realSeconds;
+    if (perSec > 0) {
+      spec.estimatedUsd = Math.round(realSeconds * perSec * 10000) / 10000;
+    }
+  }
 
   // Verify every R2 input key belongs to this user and actually exists
   for (const imgKey of spec.inputImageKeys) {
@@ -143,20 +204,28 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
   const startKey = spec.inputImageKeys[0] ?? null;
   const endKey = spec.inputImageKeys[1] ?? null;
 
+  const rpcArgs: Record<string, unknown> = {
+    p_user: uid,
+    p_key: key,
+    p_prompt: spec.prompt || '',
+    p_seconds: spec.seconds,
+    p_res: spec.resolution,
+    p_mode: spec.mode,
+    p_aspect_ratio: spec.aspectRatio || '16:9',
+    p_start_image_key: startKey,
+    p_end_image_key: endKey,
+    p_generate_audio: spec.generateAudio !== false,
+  };
+  if (isMultiModelRpcEnabled(env)) {
+    rpcArgs.p_model = spec.model;
+    rpcArgs.p_provider = spec.provider;
+    rpcArgs.p_params_json = spec.params;
+    rpcArgs.p_estimated_usd = spec.estimatedUsd;
+  }
+
   let id: string;
   try {
-    id = await rpc<string>(env, 'create_job', {
-      p_user: uid,
-      p_key: key,
-      p_prompt: spec.prompt || '',
-      p_seconds: spec.seconds,
-      p_res: spec.resolution,
-      p_mode: spec.mode,
-      p_aspect_ratio: spec.aspectRatio || '16:9',
-      p_start_image_key: startKey,
-      p_end_image_key: endKey,
-      p_generate_audio: spec.generateAudio !== false,
-    });
+    id = await rpc<string>(env, 'create_job', rpcArgs);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
     const code = ['no_balance', 'key_reused'].find((c) => msg.includes(c));
@@ -265,7 +334,13 @@ async function flagStuck(env: Env, status: string, minutes: number, reason: stri
 
 async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): Promise<void> {
   if (!budget.hasBudget(4) || !j.provider_task_id) return;
-  const isPi = j.provider === 'piapi' || (!j.provider && j.resolution === '480p');
+  const isDraft = Boolean((j.params_json as { draft?: unknown } | null)?.draft);
+  const isLegacyKling480 =
+    !j.provider &&
+    (!j.model || j.model === 'kling-v4.5-preview') &&
+    j.resolution === '480p' &&
+    !isDraft;
+  const isPi = j.provider === 'piapi' || isLegacyKling480;
 
   budget.take(1);
   const res = isPi
@@ -329,10 +404,11 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
 
 async function nextBatch(env: Env, filter: string, limit: number, budget: SubrequestBudget): Promise<JobRow[]> {
   if (!budget.hasBudget(2)) return [];
+  const multiCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json' : '';
   const jobs = await db<JobRow[]>(
     env,
     `jobs?${filter}&order=last_checked_at.asc.nullsfirst&limit=${limit}` +
-      '&select=id,user_id,prompt,seconds,resolution,provider_task_id,mode,aspect_ratio,start_image_key,end_image_key,generate_audio,created_at',
+      `&select=id,user_id,prompt,seconds,resolution,provider_task_id,mode,aspect_ratio,start_image_key,end_image_key,generate_audio,created_at${multiCols}`,
     {},
     budget,
   );
@@ -365,9 +441,12 @@ async function poll(env: Env): Promise<void> {
   }
 
   try {
-    // Protected by BeatAPI Idempotency-Key: job.id and deterministic frame URL expiry from job.created_at
-    const stuck = `status=eq.sending&resolution=eq.1080p&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}`;
-    for (const j of await nextBatch(env, stuck, 1, budget)) {
+    // Protected by BeatAPI Idempotency-Key: job.id and deterministic frame URL expiry from job.created_at.
+    // Never retry PiAPI automatically because PiAPI has no Idempotency-Key header.
+    const stuckFilter = isMultiModelRpcEnabled(env)
+      ? `status=eq.sending&provider=eq.beatapi&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}`
+      : `status=eq.sending&resolution=eq.1080p&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}`;
+    for (const j of await nextBatch(env, stuckFilter, 1, budget)) {
       if (!budget.hasBudget(3)) break;
       await sendJob(env, j, true, budget).catch((err) =>
         console.log('resend', j.id, err instanceof Error ? err.message : String(err)),
@@ -379,10 +458,11 @@ async function poll(env: Env): Promise<void> {
 
   try {
     if (budget.hasBudget(4)) {
+      const multiCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json' : '';
       const queued = await db<JobRow[]>(
         env,
         `jobs?status=eq.queued&created_at=lt.${agoIso(2)}` +
-          '&select=id,prompt,seconds,resolution,mode,aspect_ratio,start_image_key,end_image_key,generate_audio,created_at' +
+          `&select=id,prompt,seconds,resolution,mode,aspect_ratio,start_image_key,end_image_key,generate_audio,created_at${multiCols}` +
           '&order=created_at&limit=1',
         {},
         budget,

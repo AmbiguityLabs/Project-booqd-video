@@ -1,12 +1,31 @@
 import type { Env } from '../types.ts';
 
 export const MAX_TOPUP_BDT = 50_000;
-export const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
-export const MAX_BUFFERED_VIDEO_BYTES = 15 * 1024 * 1024;
+export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;          // 100 MB when Content-Length is known (zero-copy stream)
+export const MAX_BUFFERED_VIDEO_BYTES = 32 * 1024 * 1024;  // 32 MB when Content-Length is absent (safe for 128 MB isolate RAM)
 export const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024;
 export const INPUT_URL_TTL_SEC = 24 * 3600;
 export const MAX_WEBHOOK_AGE_SEC = 300;
 export const MAX_POLL_SUBREQUESTS = 38;
+
+export const LEGACY_SAFE_MODELS = new Set(['kling-v4.5-preview']);
+
+export function isMultiModelRpcEnabled(env: Env): boolean {
+  return env.ENABLE_MULTI_MODEL_RPC === 'true';
+}
+
+export function isModelEnabled(env: Env, modelId: string): boolean {
+  if (env.ALLOW_ALL_MODELS === 'true' && isMultiModelRpcEnabled(env)) return true;
+  return LEGACY_SAFE_MODELS.has(modelId);
+}
+
+export function getMaxVideoBytes(env: Env): number {
+  const rawMb = Number(env.MAX_VIDEO_MB);
+  if (Number.isFinite(rawMb) && rawMb >= 10 && rawMb <= 500) {
+    return Math.floor(rawMb * 1024 * 1024);
+  }
+  return MAX_VIDEO_BYTES;
+}
 
 export const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const INPUT_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp)$/i;

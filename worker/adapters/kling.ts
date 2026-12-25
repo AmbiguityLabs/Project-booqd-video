@@ -462,9 +462,8 @@ const klingV4: ModelAdapter = {
 
     // Verified non-linear pricing from _live_video_pricing.json
     const hasVideoInput = refVideosCount > 0 || videoElementsCount > 0;
-    const refVideoSec = typeof input.reference_video_seconds === 'number' && input.reference_video_seconds > 0
-      ? Math.min(30, input.reference_video_seconds)
-      : 8;
+    // Never trust client-supplied reference_video_seconds for billing estimates; use conservative cap.
+    const refVideoSec = 30;
     const extraRefSec = Math.max(0, refVideoSec - 8);
     let estimatedUsd: number;
     if (!hasVideoInput) {
@@ -600,9 +599,8 @@ const klingV4Flash: ModelAdapter = {
       aspectRatio = ar;
     }
 
-    const refVideoSec = typeof input.reference_video_seconds === 'number' && input.reference_video_seconds > 0
-      ? Math.min(20, input.reference_video_seconds)
-      : 8;
+    // Never trust client-supplied reference_video_seconds for billing estimates; use conservative cap.
+    const refVideoSec = 20;
     const estimatedUsd =
       refVideosCount > 0
         ? (0.8568 / 8) * seconds + Math.max(0, refVideoSec - 8) * 0.05355

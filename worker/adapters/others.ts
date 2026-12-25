@@ -189,10 +189,8 @@ const pixverseV7: ModelAdapter = {
     }
 
     const pSpec = PIX_RATES[res];
-    const refSec =
-      typeof input.reference_video_seconds === 'number' && input.reference_video_seconds > 0
-        ? Math.ceil(input.reference_video_seconds)
-        : 8;
+    // Never trust client-supplied reference_video_seconds for billing estimates; use conservative cap.
+    const refSec = 60;
     const estimatedUsd =
       refVidCount > 0
         ? (pSpec.ref8s / 8) * seconds + Math.max(0, refSec - 8) * pSpec.refPerSec

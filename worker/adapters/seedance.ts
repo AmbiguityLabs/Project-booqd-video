@@ -594,10 +594,8 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
       if (cfg.fixedPerVideo) {
         estimatedUsd = pSpec.base8s;
       } else if (refVidCount > 0 && pSpec.v2v8s && pSpec.refPerSec) {
-        const refSec =
-          typeof input.reference_video_seconds === 'number' && input.reference_video_seconds > 0
-            ? input.reference_video_seconds
-            : 8;
+        // Never trust client-supplied reference_video_seconds for billing estimates; use conservative cap.
+        const refSec = cfg.maxDur;
         estimatedUsd = (pSpec.v2v8s / 8) * seconds + Math.max(0, refSec - 8) * pSpec.refPerSec;
       } else {
         estimatedUsd = (pSpec.base8s / 8) * seconds;

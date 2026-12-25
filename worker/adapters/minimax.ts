@@ -239,10 +239,8 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
       const multiplier = cfg.doubleRateAbove15s && seconds >= 16 ? 2 : 1;
       let estimatedUsd: number;
       if (refVidCount > 0 && rateSpec.v2v8s && rateSpec.refPerSec) {
-        const refSec =
-          typeof input.reference_video_seconds === 'number' && input.reference_video_seconds > 0
-            ? input.reference_video_seconds
-            : 8;
+        // Never trust client-supplied reference_video_seconds for billing estimates; use conservative cap.
+        const refSec = cfg.maxDur;
         estimatedUsd = (rateSpec.v2v8s / 8) * seconds * multiplier + Math.max(0, refSec - 8) * rateSpec.refPerSec;
       } else {
         estimatedUsd = (rateSpec.base8s / 8) * seconds * multiplier;

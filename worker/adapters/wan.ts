@@ -97,10 +97,7 @@ function createWanAdapter(id: 'wan-3.0' | 'wan-3.0-prime'): ModelAdapter {
       const pSpec = pricing[res];
       const estimatedUsd =
         refVidCount > 0
-          ? (pSpec.ref8s / 8) * seconds +
-            (pSpec.refPerSec && typeof input.reference_video_seconds === 'number'
-              ? Math.max(0, input.reference_video_seconds - 8) * pSpec.refPerSec
-              : 0)
+          ? (pSpec.ref8s / 8) * seconds + (pSpec.refPerSec ? Math.max(0, 30 - 8) * pSpec.refPerSec : 0)
           : (pSpec.base8s / 8) * seconds;
 
       const mode = refVidCount + refAudCount > 0 ? 'reference' : imgCheck.refs.length > 1 ? 'frames' : imgCheck.refs.length === 1 ? 'i2v' : 't2v';
@@ -192,7 +189,8 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
       const rawDur = input.duration !== undefined ? input.duration : input.seconds;
       let seconds = 5;
       if (taskType === 'edit' && (rawDur === undefined || rawDur === -1)) {
-        seconds = 5; // sentinel omitted in BeatAPI edit call
+        // Conservative upper bound (45s) when edit duration is omitted so billing never undercharges.
+        seconds = 45;
       } else {
         const parsedDur = readSeconds(input, 5);
         if (parsedDur === null || parsedDur < 4 || parsedDur > 45) {
@@ -265,10 +263,8 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
       if (imgCheck.refs.length > 0) params.image_refs = imgCheck.refs;
 
       const pSpec = pricing[res];
-      const refSec =
-        typeof input.reference_video_seconds === 'number' && input.reference_video_seconds > 0
-          ? Math.ceil(input.reference_video_seconds)
-          : 8;
+      // Never trust client-supplied reference_video_seconds for billing estimates; use conservative cap.
+      const refSec = 45;
       const estimatedUsd =
         refVidCount > 0
           ? (pSpec.ref8s / 8) * seconds + Math.max(0, refSec - 8) * pSpec.refPerSec

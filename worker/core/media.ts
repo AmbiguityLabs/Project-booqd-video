@@ -4,10 +4,10 @@ import {
   INPUT_URL_TTL_SEC,
   MAX_BUFFERED_VIDEO_BYTES,
   MAX_INPUT_IMAGE_BYTES,
-  MAX_VIDEO_BYTES,
   STRICT_UUID_RE,
   getApiBaseUrl,
   getInputSigningSecret,
+  getMaxVideoBytes,
 } from './config.ts';
 import { authenticatedUserId } from './db.ts';
 import { jsonResponse, validHmacHex } from './http.ts';
@@ -152,8 +152,9 @@ export async function streamVideoToR2(env: Env, key: string, videoResponse: Resp
   const rawLen = videoResponse.headers.get('Content-Length');
   const declaredLen = rawLen !== null ? Number(rawLen) : NaN;
 
+  const maxVideoBytes = getMaxVideoBytes(env);
   if (Number.isInteger(declaredLen) && declaredLen > 0) {
-    if (declaredLen > MAX_VIDEO_BYTES) {
+    if (declaredLen > maxVideoBytes) {
       await videoResponse.body?.cancel?.().catch(() => {});
       throw new Error(`media_too_large:${declaredLen}`);
     }
