@@ -236,6 +236,12 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
       if (imgCheck.refs.length > 0 && refImgCount + refVidCount + refAudCount > 0) {
         return { ok: false, error: 'input', message: 'images cannot be combined with reference inputs' };
       }
+      if (cfg.maxRefAudios > 0 && refAudCount > 0 && refImgCount + refVidCount === 0) {
+        return { ok: false, error: 'input', message: `${cfg.id} reference_audios requires at least one reference image or video` };
+      }
+      if (aspectRatio === 'adaptive' && imgCheck.refs.length === 0 && refImgCount + refVidCount + refAudCount === 0) {
+        return { ok: false, error: 'input', message: `${cfg.id} text mode does not support aspect_ratio="adaptive"` };
+      }
       if (imgCheck.refs.length > 0) params.image_refs = imgCheck.refs;
 
       if (input.seed !== undefined) {

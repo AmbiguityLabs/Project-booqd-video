@@ -177,6 +177,18 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
   }
   const spec = validation.spec;
 
+  // Legacy mode without params_json polls 480p Kling jobs on PiAPI; block BeatAPI drafts until multi-model RPC is enabled.
+  if (!isMultiModelRpcEnabled(env) && (spec.params.draft === true || typeof spec.params.draft_task_id === 'string')) {
+    return jsonResponse(
+      env,
+      {
+        error: 'model_disabled',
+        message: 'Draft and draft_task_id jobs require ENABLE_MULTI_MODEL_RPC=true so polling routes to BeatAPI.',
+      },
+      403,
+    );
+  }
+
   // Fail closed BEFORE debiting the user or claiming the job if the routed provider key is missing.
   if (spec.provider === 'piapi' && !env.PIAPI_KEY) {
     return jsonResponse(env, { error: 'provider_config', message: 'PIAPI_KEY is not configured.' }, 500);
@@ -265,7 +277,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     if (cost === null) {
       return jsonResponse(
         env,
-        { error: 'pricing_config', message: 'CREDITS_PER_USD must be set to a positive number.' },
+        { error: 'pricing_config', message: 'CREDITS_PER_USD must be between 50 and 10000.' },
         500,
       );
     }

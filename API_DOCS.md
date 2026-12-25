@@ -151,6 +151,7 @@ Uploads an input image, reference video, or reference audio file to R2 (`inputs/
   - **Videos (`kind: "video"`, max `25 MB`):** MP4 (`ftyp` → `.mp4`, `video/mp4`), QuickTime MOV (`ftypqt  ` → `.mov`, `video/quicktime`), WebM (`1A 45 DF A3` → `.webm`, `video/webm`)
   - **Audio (`kind: "audio"`, max `15 MB`):** MP3 (`ID3` or MPEG sync → `.mp3`, `audio/mpeg`), WAV (`RIFF....WAVE` → `.wav`, `audio/wav`), OGG (`OggS` → `.ogg`, `audio/ogg`), M4A (`ftypm4a`/`ftypm4b` → `.m4a`, `audio/mp4`)
 - **Size limits:** `1` byte up to the per-kind cap above (multipart `Content-Length` rejected above `25 MB + 128 KB`).
+- **Per-user rate limit:** Max `20` uploads/minute and `100` uploads/hour per user (in-isolate sliding window).
 
 **Response `200 OK`:**
 ```json
@@ -164,7 +165,7 @@ Uploads an input image, reference video, or reference audio file to R2 (`inputs/
 ```
 > Pass **`key`** in `images`, `start_image_key`, `end_image_key`, `reference_images`, `reference_videos`, `reference_audios`, or `elements[]` when calling `POST /jobs`. (Using `key` keeps ownership verified and lets the Worker re-sign deterministically on retry.)
 
-**Errors:** `401 login`, `400 missing_file`, `400 empty_file`, `400 unsupported_media_type`, `413 image_too_large` (images > 10 MB), `413 media_too_large` (video > 25 MB, audio > 15 MB, or oversized request).
+**Errors:** `401 login`, `429 rate_limited`, `400 missing_file`, `400 empty_file`, `400 unsupported_media_type`, `413 image_too_large` (images > 10 MB), `413 media_too_large` (video > 25 MB, audio > 15 MB, or oversized request).
 
 ---
 
@@ -196,17 +197,17 @@ Validates inputs, deducts/holds balance via Supabase `create_job`, creates a `qu
 | `prompt` | `string` | Model-dependent | Trimmed non-empty string. Max `5000` chars on most models (`4096` Grok 1.5, `20000` HappyWan*). Omitted on `draft_task_id` jobs. |
 | `duration` | `integer` | No | Seconds. Alias: **`seconds`** (`duration` takes precedence if both sent). Range & default depend on model. Forbidden on `veo-3.1`. |
 | `resolution` | `string` | No | Model-dependent enum (`480p`, `720p`, `768p`, `1080p`, `2K`, `4K`, or `std`/`pro` on `kling-v3`). |
-| `aspect_ratio` | `string` | No | Model-dependent enum. **Forbidden** on `minimax-h3-max`, `minimax-h3-max-turbo`, and when `images` are sent on `kling-v4`, `kling-v4-flash`, `magi-2`. |
+| `aspect_ratio` | `string` | No | Model-dependent enum. **Forbidden** on `minimax-h3-max`, `minimax-h3-max-turbo`, when `images` are sent on `kling-v4`, `kling-v4-flash`, `magi-2`, `grok-imagine-video-1.5`, and `"adaptive"` in text mode on `minimax-h3`/`minimax-h3-fast`. |
 | `images` | `string[]` | No | Array of user-owned image R2 keys (`inputs/<uid>/<file>.(jpg\|png\|webp)`) existing in R2, or public `https://` URLs. Cannot be combined with `reference_*` (or `elements` on `kling-v4`). |
 | `start_image_key` | `string` | No | Legacy alias for 1st frame R2 key (ignored if `images` is provided). |
 | `end_image_key` | `string` | No | Legacy alias for 2nd frame R2 key. **Requires** `start_image_key`. |
-| `reference_images` | `string[]` | No | Public `https://` URLs or user-owned image R2 keys (signed at send time). Limits vary by model. |
+| `reference_images` | `string[]` | No | Public `https://` URLs or user-owned image R2 keys (signed at send time). Limits vary by model. On `seedance-2`, `1080p` is forbidden with `reference_images`. |
 | `reference_videos` | `string[]` | No | Public `https://` URLs or user-owned video R2 keys (`mp4\|mov\|webm`). Limits vary by model. |
-| `reference_audios` | `string[]` | No | Public `https://` URLs or user-owned audio R2 keys (`mp3\|wav\|ogg\|m4a`). Limits vary by model. |
+| `reference_audios` | `string[]` | No | Public `https://` URLs or user-owned audio R2 keys (`mp3\|wav\|ogg\|m4a`). Audio-only is rejected on `minimax-h3`/`-fast`, `pixverse-v7`, `happywan*`, `seedance-2`, `seedance-2-fast`, `seedance-2-mini`, `seedance-2.5-flash`, `seedance-2.6-flash`, and all `seedance-*-beta`. |
 | `reference_video_seconds` | `number` | No | **Ignored for billing estimates** (adapters enforce conservative max-duration caps for anti-spoofing). |
 | `generate_audio` | `boolean` | No | Audio toggle on supported models. Alias on `kling-v3`: `sound`. |
 | `seed` | `integer` | No | Only on models supporting seeds (see Section 7). |
-| `task_type` | `string` | No | `"auto" \| "reference" \| "edit" \| "extend"` on supported models. |
+| `task_type` | `string` | No | `"auto" \| "reference" \| "edit" \| "extend"` on supported models. `edit` forbids explicit `duration` (except `-1` on `happywan*`) and fixed `aspect_ratio`; `edit`/`extend` require `reference_videos` (and forbid `scenes` on `muse-video-2`); `reference` on `seedance-2.5`/`2.6`/`2.6-flash` requires matching `reference_*` inputs. |
 | `draft` | `boolean` | No | Only `kling-v4.5-preview` and `seedance-2.5` (requires `resolution: "480p"`). On `seedance-2.5`, `draft: true` forbids `task_type: "edit" \| "extend"`. |
 | `draft_task_id` | `string` | No | Only `kling-v4.5-preview` and `seedance-2.5` (matches `^task_[0-9A-Za-z]{32}$`). Must reference a completed draft owned by the same user and model, created within **7 days**. |
 | `elements` | `object[]` | No | Only `kling-v4` and `kling-v3` (different schemas — see Section 7.1). Element URL arrays accept public `https://` URLs or user-owned typed R2 keys. |
@@ -514,7 +515,7 @@ All models: `images` max `2` (cannot combine with `reference_*`), prompt max `50
 
 | Model ID | Resolutions (def **`720p`**) | Duration (def `5`) | Aspect Ratio (def **`16:9`**) | Audio | USD/s |
 |---|---|---|---|---|---|
-| `gemini-omni-1.2-flash` | `720p`, `1080p`, `4K` | `3–15s` | `16:9`, `9:16` | Always on *(rejects `generate_audio` & `reference_audios`)* | `720p`: **$0.049/s** · `1080p`: **$0.0728/s** · `4K`: **$0.1463/s** |
+| `gemini-omni-1.2-flash` | `720p`, `1080p`, `4K` | `3–15s` | `16:9`, `9:16` | Always on *(rejects `generate_audio` & `reference_audios`)* | `720p`: **$0.021/s** · `1080p`: **$0.0312/s** · `4K`: **$0.0627/s** |
 | `gemini-omni-1.1-flash` | `720p`, `1080p`, `4K` | `3–10s` | `16:9`, `9:16` | Always on *(rejects `generate_audio` & `reference_audios`)* | `720p`: **$0.06/s** · `1080p`: **$0.09/s** · `4K`: **$0.18/s** |
 
 - `images`: max `2` (cannot combine with `reference_*`).
@@ -568,7 +569,7 @@ All models: `images` max `2` (cannot combine with `reference_*`), prompt max `50
 | `USE_FAIL_ORDER_RPC` | `plain_text` | Optional | `"true"` to invoke `fail_order` on VerifyTaka errors |
 | `ENABLE_MULTI_MODEL_RPC` | `plain_text` | For 34 models | `"true"` after applying `supabase/migrations/20261224_multi_model_billing.sql` to persist/reload `model`, `provider`, `params_json`, `cost`, and `last_frame_key` |
 | `ALLOW_ALL_MODELS` | `plain_text` | For 34 models | `"true"` (together with `ENABLE_MULTI_MODEL_RPC="true"`) to unlock all 34 live models instead of `kling-v4.5-preview` only |
-| `CREDITS_PER_USD` | `plain_text` | With multi-model RPC | Positive number used to compute `cost = ceil(estimated_usd * CREDITS_PER_USD)` |
+| `CREDITS_PER_USD` | `plain_text` | With multi-model RPC | Number between `50` and `10000` used to compute `cost = ceil(estimated_usd * CREDITS_PER_USD)` |
 | `MAX_VIDEO_MB` | `plain_text` | Optional | Overrides known-`Content-Length` generated video cap (`10`–`500` MB; default `100` MB) |
 
 ### Deploy Tooling & CLI (`scripts/deploy-worker.ts`)

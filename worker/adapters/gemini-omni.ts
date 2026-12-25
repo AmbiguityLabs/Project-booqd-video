@@ -32,8 +32,8 @@ const OMNI_CONFIGS: OmniConfig[] = [
     id: 'gemini-omni-1.2-flash',
     displayName: 'Gemini Omni 1.2 Flash',
     maxDur: 15,
-    rates8s: { '720p': 0.392, '1080p': 0.5824, '4K': 1.1704 },
-    pricingNote: '720p $0.049/s, 1080p $0.0728/s, 4K $0.1463/s (audio always on).',
+    rates8s: { '720p': 0.168, '1080p': 0.2496, '4K': 0.5016 },
+    pricingNote: '720p $0.021/s, 1080p $0.0312/s, 4K $0.0627/s (audio always on).',
   },
   {
     id: 'gemini-omni-1.1-flash',

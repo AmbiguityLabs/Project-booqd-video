@@ -6,6 +6,8 @@ import {
   MAX_INPUT_AUDIO_BYTES,
   MAX_INPUT_IMAGE_BYTES,
   MAX_INPUT_VIDEO_BYTES,
+  MAX_UPLOADS_PER_HOUR,
+  MAX_UPLOADS_PER_MINUTE,
   STRICT_UUID_RE,
   getApiBaseUrl,
   getInputSigningSecret,
@@ -153,9 +155,43 @@ export async function buildSignedInputUrl(env: Env, key: string, baseTimestampMs
   return `${getApiBaseUrl(env)}/${key}?exp=${exp}&sig=${sig}`;
 }
 
+const UPLOAD_LOG = new Map<string, number[]>();
+
+function checkUploadRateLimit(uid: string, nowMs = Date.now()): boolean {
+  const hourAgo = nowMs - 3600_000;
+  const minuteAgo = nowMs - 60_000;
+
+  if (UPLOAD_LOG.size > 1000) {
+    for (const [k, ts] of UPLOAD_LOG) {
+      const kept = ts.filter((t) => t > hourAgo);
+      if (kept.length === 0) UPLOAD_LOG.delete(k);
+      else UPLOAD_LOG.set(k, kept);
+    }
+  }
+
+  const recent = (UPLOAD_LOG.get(uid) || []).filter((t) => t > hourAgo);
+  const lastMinuteCount = recent.filter((t) => t > minuteAgo).length;
+  if (lastMinuteCount >= MAX_UPLOADS_PER_MINUTE || recent.length >= MAX_UPLOADS_PER_HOUR) {
+    UPLOAD_LOG.set(uid, recent);
+    return false;
+  }
+
+  recent.push(nowMs);
+  UPLOAD_LOG.set(uid, recent);
+  return true;
+}
+
 export async function handleUploadInputFrame(req: Request, env: Env): Promise<Response> {
   const uid = await authenticatedUserId(req, env);
   if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+
+  if (!checkUploadRateLimit(uid)) {
+    return jsonResponse(
+      env,
+      { error: 'rate_limited', message: `Upload limit exceeded (max ${MAX_UPLOADS_PER_MINUTE}/min, ${MAX_UPLOADS_PER_HOUR}/hr).` },
+      429,
+    );
+  }
 
   const hardUploadCap = Math.max(MAX_INPUT_IMAGE_BYTES, MAX_INPUT_VIDEO_BYTES, MAX_INPUT_AUDIO_BYTES);
   const declaredLen = Number(req.headers.get('Content-Length'));

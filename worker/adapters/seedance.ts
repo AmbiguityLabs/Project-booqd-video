@@ -173,7 +173,7 @@ const SEEDANCE_CONFIGS: SeedanceModelConfig[] = [
     maxRefVideos: 3,
     maxRefAudios: 3,
     audioMode: 'optional',
-    audioNeedsVisualRef: false,
+    audioNeedsVisualRef: true,
     allowSeed: true,
     allowReturnLastFrame: true,
     allowOutputFormat: false,
@@ -201,7 +201,7 @@ const SEEDANCE_CONFIGS: SeedanceModelConfig[] = [
     maxRefVideos: 3,
     maxRefAudios: 3,
     audioMode: 'optional',
-    audioNeedsVisualRef: false,
+    audioNeedsVisualRef: true,
     allowSeed: true,
     allowReturnLastFrame: true,
     allowOutputFormat: false,
@@ -227,7 +227,7 @@ const SEEDANCE_CONFIGS: SeedanceModelConfig[] = [
     maxRefVideos: 3,
     maxRefAudios: 3,
     audioMode: 'none', // schema has NO generate_audio field
-    audioNeedsVisualRef: false,
+    audioNeedsVisualRef: true,
     allowSeed: true,
     allowReturnLastFrame: true,
     allowOutputFormat: false,
@@ -502,14 +502,32 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
         return { ok: false, error: 'input', message: 'draft requires resolution="480p"' };
       }
 
-      const seconds = readSeconds(input, 5);
-      if (seconds === null || seconds < cfg.minDur || seconds > cfg.maxDur) {
-        return { ok: false, error: 'input', message: `duration must be integer ${cfg.minDur}-${cfg.maxDur}` };
+      const rawDur = input.duration !== undefined ? input.duration : input.seconds;
+      const taskTypePre = typeof input.task_type === 'string' ? input.task_type : undefined;
+      let seconds = 5;
+      let omitDuration = false;
+      if (cfg.allowTaskType && taskTypePre === 'edit') {
+        if (rawDur !== undefined) {
+          return { ok: false, error: 'input', message: 'task_type "edit" keeps the reference video length: leave duration out' };
+        }
+        omitDuration = true;
+        seconds = cfg.maxDur;
+      } else {
+        const parsedSeconds = readSeconds(input, 5);
+        if (parsedSeconds === null || parsedSeconds < cfg.minDur || parsedSeconds > cfg.maxDur) {
+          return { ok: false, error: 'input', message: `duration must be integer ${cfg.minDur}-${cfg.maxDur}` };
+        }
+        seconds = parsedSeconds;
       }
 
-      const ar = input.aspect_ratio === undefined ? cfg.defaultAspect : input.aspect_ratio;
-      if (typeof ar !== 'string' || !ASPECTS.has(ar)) {
-        return { ok: false, error: 'input', message: 'aspect_ratio must be adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, or 9:16' };
+      let ar: string | null = cfg.defaultAspect;
+      if (input.aspect_ratio !== undefined) {
+        if (typeof input.aspect_ratio !== 'string' || !ASPECTS.has(input.aspect_ratio)) {
+          return { ok: false, error: 'input', message: 'aspect_ratio must be adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, or 9:16' };
+        }
+        ar = input.aspect_ratio;
+      } else if (cfg.allowTaskType && (taskTypePre === 'edit' || taskTypePre === 'extend')) {
+        ar = null;
       }
 
       const imgCheck = extractImageRefs(input);
@@ -556,6 +574,9 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
       if (imgCheck.refs.length > 0 && refImgCount + refVidCount + refAudCount > 0) {
         return { ok: false, error: 'input', message: 'images cannot be combined with reference inputs' };
       }
+      if (cfg.id === 'seedance-2' && res === '1080p' && refImgCount > 0) {
+        return { ok: false, error: 'input', message: 'Seedance 2.0 does not support 1080p with reference_images' };
+      }
       if (cfg.audioNeedsVisualRef && refAudCount > 0 && refImgCount + refVidCount === 0) {
         return { ok: false, error: 'input', message: 'reference_audios requires at least one reference_images or reference_videos' };
       }
@@ -601,9 +622,30 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
         if (isDraft && (input.task_type === 'edit' || input.task_type === 'extend')) {
           return { ok: false, error: 'input', message: 'draft cannot edit or extend a video; task_type must be auto or reference' };
         }
+        if (input.task_type === 'reference') {
+          const requiredCount = cfg.audioNeedsVisualRef ? refImgCount + refVidCount : refImgCount + refVidCount + refAudCount;
+          if (requiredCount === 0) {
+            return {
+              ok: false,
+              error: 'input',
+              message: cfg.audioNeedsVisualRef
+                ? `task_type "reference" on ${cfg.id} requires at least one reference_images or reference_videos`
+                : `task_type "reference" on ${cfg.id} requires at least one reference_* input`,
+            };
+          }
+        }
+        if (input.task_type === 'edit' || input.task_type === 'extend') {
+          if (refVidCount === 0) {
+            return { ok: false, error: 'input', message: `task_type "${input.task_type}" requires reference_videos` };
+          }
+          if (ar !== null && ar !== 'adaptive') {
+            return { ok: false, error: 'input', message: `task_type "${input.task_type}" keeps the reference video aspect ratio: omit aspect_ratio or send "adaptive"` };
+          }
+        }
         params.task_type = input.task_type;
       }
 
+      if (omitDuration) params.omit_duration = true;
       if (isDraft) params.draft = true;
       if (imgCheck.refs.length > 0) params.image_refs = imgCheck.refs;
 
@@ -663,10 +705,14 @@ function createSeedanceAdapter(cfg: SeedanceModelConfig): ModelAdapter {
       const body: Record<string, unknown> = {
         model: cfg.id,
         prompt: job.prompt || '',
-        duration: job.seconds,
         resolution: job.resolution,
-        aspect_ratio: job.aspect_ratio || cfg.defaultAspect,
       };
+      if (!p.omit_duration) body.duration = job.seconds;
+      if (job.aspect_ratio) {
+        body.aspect_ratio = job.aspect_ratio;
+      } else if (p.task_type !== 'edit' && p.task_type !== 'extend') {
+        body.aspect_ratio = cfg.defaultAspect;
+      }
       if (cfg.audioMode !== 'none') {
         body.generate_audio = cfg.audioMode === 'always_on' ? true : job.generate_audio !== false;
       }

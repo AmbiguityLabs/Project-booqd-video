@@ -6,6 +6,10 @@ export const MAX_BUFFERED_VIDEO_BYTES = 32 * 1024 * 1024;  // 32 MB when Content
 export const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_INPUT_VIDEO_BYTES = 25 * 1024 * 1024;
 export const MAX_INPUT_AUDIO_BYTES = 15 * 1024 * 1024;
+export const MAX_UPLOADS_PER_MINUTE = 20;
+export const MAX_UPLOADS_PER_HOUR = 100;
+export const MIN_CREDITS_PER_USD = 50;
+export const MAX_CREDITS_PER_USD = 10_000;
 export const INPUT_URL_TTL_SEC = 24 * 3600;
 export const MAX_WEBHOOK_AGE_SEC = 300;
 export const MAX_POLL_SUBREQUESTS = 38;
@@ -32,7 +36,7 @@ export function getMaxVideoBytes(env: Env): number {
 export function computeCreditCost(estimatedUsd: number, env: Env): number | null {
   const rawRate = env.CREDITS_PER_USD?.trim() || '';
   const rate = Number(rawRate);
-  if (!rawRate || !Number.isFinite(rate) || rate <= 0) return null;
+  if (!rawRate || !Number.isFinite(rate) || rate < MIN_CREDITS_PER_USD || rate > MAX_CREDITS_PER_USD) return null;
   if (!Number.isFinite(estimatedUsd) || estimatedUsd <= 0) return null;
   const cost = Math.ceil(estimatedUsd * rate);
   return Number.isSafeInteger(cost) && cost > 0 ? cost : null;

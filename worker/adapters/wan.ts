@@ -205,7 +205,10 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
 
       const rawDur = input.duration !== undefined ? input.duration : input.seconds;
       let seconds = 5;
-      if (taskType === 'edit' && (rawDur === undefined || rawDur === -1)) {
+      if (taskType === 'edit') {
+        if (rawDur !== undefined && rawDur !== -1) {
+          return { ok: false, error: 'input', message: 'task_type "edit" keeps the source video length: omit duration or send -1' };
+        }
         // Conservative upper bound (45s) when edit duration is omitted so billing never undercharges.
         seconds = 45;
       } else {
@@ -264,6 +267,9 @@ function createHappyWanAdapter(id: 'happywan' | 'happywan-prime'): ModelAdapter 
       if (input.aspect_ratio !== undefined) {
         if (typeof input.aspect_ratio !== 'string' || !HW_ASPECTS.has(input.aspect_ratio)) {
           return { ok: false, error: 'input', message: 'invalid aspect_ratio' };
+        }
+        if (taskType === 'edit' && input.aspect_ratio !== 'adaptive') {
+          return { ok: false, error: 'input', message: 'task_type "edit" keeps the reference video aspect ratio: omit aspect_ratio or send "adaptive"' };
         }
         if (input.aspect_ratio === 'adaptive' && refVidCount === 0) {
           return { ok: false, error: 'input', message: 'aspect_ratio="adaptive" requires reference_videos' };

@@ -56,11 +56,6 @@ const grokImagine15: ModelAdapter = {
       return { ok: false, error: 'input', message: 'duration must be integer 1-15' };
     }
 
-    const ar = input.aspect_ratio === undefined ? '16:9' : input.aspect_ratio;
-    if (typeof ar !== 'string' || !GROK_ASPECTS.has(ar)) {
-      return { ok: false, error: 'input', message: 'aspect_ratio must be 1:1, 16:9, 9:16, 3:2, 2:3, or auto' };
-    }
-
     const imgCheck = extractImageRefs(input);
     if (!imgCheck.ok) return { ok: false, error: 'input', message: imgCheck.message };
     if (imgCheck.refs.length > 1) {
@@ -83,7 +78,19 @@ const grokImagine15: ModelAdapter = {
     if (imgCheck.refs.length > 0 && refCount > 0) {
       return { ok: false, error: 'input', message: 'images cannot be combined with reference_images' };
     }
-    if (imgCheck.refs.length > 0) params.image_refs = imgCheck.refs;
+    let aspectRatio: string | null = null;
+    if (imgCheck.refs.length > 0) {
+      if (input.aspect_ratio !== undefined) {
+        return { ok: false, error: 'input', message: 'grok-imagine-video-1.5 does not accept aspect_ratio with a single image' };
+      }
+      params.image_refs = imgCheck.refs;
+    } else {
+      const ar = input.aspect_ratio === undefined ? '16:9' : input.aspect_ratio;
+      if (typeof ar !== 'string' || !GROK_ASPECTS.has(ar)) {
+        return { ok: false, error: 'input', message: 'aspect_ratio must be 1:1, 16:9, 9:16, 3:2, 2:3, or auto' };
+      }
+      aspectRatio = ar;
+    }
 
     return {
       ok: true,
@@ -95,7 +102,7 @@ const grokImagine15: ModelAdapter = {
         prompt,
         seconds,
         resolution: res,
-        aspectRatio: ar,
+        aspectRatio,
         generateAudio: null,
         inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
@@ -111,10 +118,13 @@ const grokImagine15: ModelAdapter = {
       prompt: job.prompt || '',
       duration: job.seconds,
       resolution: job.resolution,
-      aspect_ratio: job.aspect_ratio || '16:9',
     };
     const imageRefs = Array.isArray(p.image_refs) ? (p.image_refs as string[]) : [];
-    if (imageRefs.length > 0) body.images = await resolveRefs(imageRefs, ctx);
+    if (imageRefs.length > 0) {
+      body.images = await resolveRefs(imageRefs, ctx);
+    } else if (job.aspect_ratio) {
+      body.aspect_ratio = job.aspect_ratio;
+    }
     const refImages = await resolveRefField(p.reference_images, ctx);
     if (refImages) body.reference_images = refImages;
 
@@ -200,8 +210,8 @@ const pixverseV7: ModelAdapter = {
       refAudCount = c.urls.length;
     }
 
-    if (refImgCount + refVidCount + refAudCount === 0) {
-      return { ok: false, error: 'input', message: 'pixverse-v7 requires at least one reference_images, reference_videos, or reference_audios' };
+    if (refImgCount + refVidCount === 0) {
+      return { ok: false, error: 'input', message: 'pixverse-v7 requires at least one reference_images or reference_videos (audio alone is not accepted)' };
     }
 
     const pSpec = PIX_RATES[res];
@@ -461,11 +471,13 @@ const museVideo2: ModelAdapter = {
       allR2Keys.push(...c.r2Keys);
       refTotal += c.urls.length;
     }
+    let refVidCount = 0;
     if (input.reference_videos !== undefined) {
       const c = validateUrlArray(input.reference_videos, 'reference_videos', 1, 5, 'video');
       if (!c.ok) return { ok: false, error: 'input', message: c.message };
       params.reference_videos = c.urls;
       allR2Keys.push(...c.r2Keys);
+      refVidCount = c.urls.length;
       refTotal += c.urls.length;
     }
     if (input.reference_audios !== undefined) {
@@ -490,6 +502,12 @@ const museVideo2: ModelAdapter = {
     const hasKeyframes = extra.keyframes !== undefined;
     if (hasScenes && hasKeyframes) {
       return { ok: false, error: 'input', message: 'keyframes cannot be combined with scenes' };
+    }
+    if ((input.task_type === 'edit' || input.task_type === 'extend') && refVidCount === 0) {
+      return { ok: false, error: 'input', message: `task_type "${input.task_type}" needs a video in reference_videos` };
+    }
+    if ((input.task_type === 'edit' || input.task_type === 'extend') && hasScenes) {
+      return { ok: false, error: 'input', message: `task_type "${input.task_type}" cannot be combined with scenes` };
     }
     if (hasKeyframes && input.task_type === 'extend') {
       return { ok: false, error: 'input', message: 'keyframes cannot be used with task_type="extend"' };

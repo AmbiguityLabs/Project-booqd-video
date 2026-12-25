@@ -1177,10 +1177,11 @@ test('all families resolve R2 reference keys into signed URLs and omit undocumen
         model: 'minimax-h3',
         prompt: 'Calm lake',
         duration: 6,
+        reference_images: [refImg],
         reference_audios: [refAud],
       },
-      expectBody: { reference_audios: [`https://s/${refAud}`] },
-      expectR2: [refAud],
+      expectBody: { reference_images: [`https://s/${refImg}`], reference_audios: [`https://s/${refAud}`] },
+      expectR2: [refImg, refAud],
     },
     {
       input: {
@@ -1302,4 +1303,262 @@ test('POST /jobs stores only image R2 keys in p_start_image_key/p_end_image_key'
   );
 });
 
+test('gemini-omni-1.2-flash uses live BeatAPI pricing (-57% drop verified from beatapi.io/pricing)', () => {
+  const omni12 = getAdapter('gemini-omni-1.2-flash')!;
+  const expected: Record<string, number> = { '720p': 0.021, '1080p': 0.0312, '4K': 0.0627 };
+  for (const [res, perSec] of Object.entries(expected)) {
+    const check = omni12.validate({
+      model: 'gemini-omni-1.2-flash',
+      prompt: 'Rainy street',
+      duration: 8,
+      resolution: res,
+    });
+    assert.equal(check.ok, true, res);
+    if (check.ok) {
+      assert.equal(check.spec.estimatedUsd, Math.round(perSec * 8 * 10000) / 10000, `${res} 8s price`);
+    }
+  }
+});
 
+test('CREDITS_PER_USD rejects unsafe rates outside 50..10000 before debit', async () => {
+  for (const badRate of ['1', '49', '10001']) {
+    await withMockFetch(
+      (call) => {
+        const authRes = authHandler(call.url, call.headers);
+        if (authRes) return authRes;
+        if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+        return jsonRes({ error: 'unexpected', url: call.url }, 500);
+      },
+      async (calls) => {
+        const res = await worker.fetch(
+          postJobReq({ key: `idem_bad_rate_${badRate}`, model: 'kling-v4.5-preview', prompt: 'Hi', duration: 5, resolution: '1080p' }),
+          makeEnv({ CREDITS_PER_USD: badRate }),
+        );
+        assert.equal(res.status, 500, `rate=${badRate}`);
+        assert.equal(((await res.json()) as { error: string }).error, 'pricing_config', `rate=${badRate}`);
+        assert.equal(calls.some((c) => c.url.includes('create_job')), false);
+      },
+    );
+  }
+});
+
+test('kling-v4.5-preview draft and draft_task_id are blocked when ENABLE_MULTI_MODEL_RPC is off', async () => {
+  const legacyEnv = makeEnv({ ENABLE_MULTI_MODEL_RPC: 'false', ALLOW_ALL_MODELS: 'false' });
+  for (const payload of [
+    { key: 'idem_draft_off_1', model: 'kling-v4.5-preview', prompt: 'Hi', duration: 5, resolution: '480p', draft: true },
+    { key: 'idem_draft_off_2', model: 'kling-v4.5-preview', draft_task_id: DRAFT_TASK_ID, resolution: '1080p' },
+  ]) {
+    await withMockFetch(
+      (call) => {
+        const authRes = authHandler(call.url, call.headers);
+        if (authRes) return authRes;
+        if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+        return jsonRes({ error: 'unexpected', url: call.url }, 500);
+      },
+      async (calls) => {
+        const res = await worker.fetch(postJobReq(payload), legacyEnv);
+        assert.equal(res.status, 403, payload.key);
+        assert.equal(((await res.json()) as { error: string }).error, 'model_disabled', payload.key);
+        assert.equal(calls.some((c) => c.url.includes('create_job') || c.url.includes('beatapi.io')), false);
+      },
+    );
+  }
+});
+
+test('POST /uploads enforces per-user rate limit (20/min) without blocking other users', async () => {
+  const env = makeEnv();
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const spamUser = '99999999-9999-4999-8999-999999999999';
+  const otherUser = '88888888-8888-4888-8888-888888888888';
+
+  await withMockFetch(
+    (call) => {
+      if (call.url === 'https://mock.supabase.co/auth/v1/user') {
+        const auth = call.headers['authorization'] || '';
+        if (auth.includes('spam-token')) return jsonRes({ id: spamUser });
+        if (auth.includes('other-token')) return jsonRes({ id: otherUser });
+      }
+      return jsonRes({ error: 'unexpected' }, 500);
+    },
+    async () => {
+      for (let i = 0; i < 20; i++) {
+        const okRes = await worker.fetch(
+          new Request('https://api.example.com/uploads', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer spam-token', 'Content-Type': 'image/png' },
+            body: pngBytes,
+          }),
+          env,
+        );
+        assert.equal(okRes.status, 200, `upload #${i + 1} should succeed`);
+      }
+
+      const blockedRes = await worker.fetch(
+        new Request('https://api.example.com/uploads', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer spam-token', 'Content-Type': 'image/png' },
+          body: pngBytes,
+        }),
+        env,
+      );
+      assert.equal(blockedRes.status, 429);
+      assert.equal(((await blockedRes.json()) as { error: string }).error, 'rate_limited');
+
+      const otherRes = await worker.fetch(
+        new Request('https://api.example.com/uploads', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer other-token', 'Content-Type': 'image/png' },
+          body: pngBytes,
+        }),
+        env,
+      );
+      assert.equal(otherRes.status, 200, 'other user should not be blocked');
+    },
+  );
+});
+
+test('official BeatAPI doc audit: minimax-h3, happywan, grok-1.5, pixverse-v7, muse-video-2, seedance-* edge rules', async () => {
+  const refImg = `inputs/${USER_A}/11111111-1111-4111-8111-aaaaaaaaaaaa.jpg`;
+  const refVid = `inputs/${USER_A}/22222222-2222-4222-8222-bbbbbbbbbbbb.mp4`;
+  const refAud = `inputs/${USER_A}/33333333-3333-4333-8333-cccccccccccc.mp3`;
+
+  // MiniMax H3 / H3 Fast: no adaptive in text mode, no audio-only reference_audios
+  for (const id of ['minimax-h3', 'minimax-h3-fast']) {
+    const adapter = getAdapter(id)!;
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Text only', aspect_ratio: 'adaptive' }).ok,
+      false,
+      `${id} must reject adaptive in text mode`,
+    );
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Audio only', reference_audios: [refAud] }).ok,
+      false,
+      `${id} must reject audio-only reference_audios`,
+    );
+  }
+
+  // HappyWan / HappyWan Prime: edit forbids explicit duration (!=-1) and fixed aspect_ratio (!=adaptive)
+  for (const id of ['happywan', 'happywan-prime']) {
+    const adapter = getAdapter(id)!;
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', duration: 10, reference_videos: [refVid] }).ok,
+      false,
+      `${id} edit must reject explicit duration`,
+    );
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', duration: -1, reference_videos: [refVid] }).ok,
+      true,
+      `${id} edit allows duration=-1`,
+    );
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', aspect_ratio: '16:9', reference_videos: [refVid] }).ok,
+      false,
+      `${id} edit must reject fixed aspect_ratio`,
+    );
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', aspect_ratio: 'adaptive', reference_videos: [refVid] }).ok,
+      true,
+      `${id} edit allows aspect_ratio=adaptive`,
+    );
+  }
+
+  // Grok Imagine Video 1.5: single image forbids aspect_ratio and omits it from built body
+  const grok = getAdapter('grok-imagine-video-1.5')!;
+  assert.equal(
+    grok.validate({ model: 'grok-imagine-video-1.5', prompt: 'Animate', images: [refImg], aspect_ratio: '16:9' }).ok,
+    false,
+  );
+  const grokOk = grok.validate({ model: 'grok-imagine-video-1.5', prompt: 'Animate', images: [refImg] });
+  assert.equal(grokOk.ok, true);
+  if (grokOk.ok) {
+    assert.equal(grokOk.spec.aspectRatio, null);
+    const built = await grok.buildRequest(
+      {
+        id: JOB_1,
+        model: 'grok-imagine-video-1.5',
+        provider: 'beatapi',
+        prompt: 'Animate',
+        seconds: 8,
+        resolution: '480p',
+        aspect_ratio: null,
+        params_json: grokOk.spec.params,
+        created_at: '2026-12-24T12:00:00.000Z',
+      },
+      { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://s/${k}` },
+      makeEnv(),
+    );
+    assert.equal('aspect_ratio' in built.body, false);
+  }
+
+  // PixVerse V7: audio-only reference_audios rejected
+  const pixverse = getAdapter('pixverse-v7')!;
+  assert.equal(
+    pixverse.validate({ model: 'pixverse-v7', prompt: 'Anime', reference_audios: [refAud] }).ok,
+    false,
+  );
+
+  // Muse Video 2: edit/extend need reference_videos and forbid scenes
+  const muse = getAdapter('muse-video-2')!;
+  assert.equal(muse.validate({ model: 'muse-video-2', prompt: 'Edit', task_type: 'edit' }).ok, false);
+  assert.equal(
+    muse.validate({
+      model: 'muse-video-2',
+      prompt: 'Extend',
+      task_type: 'extend',
+      reference_videos: [refVid],
+      scenes: [{ prompt: 'Shot 1', duration: 4 }],
+    }).ok,
+    false,
+  );
+
+  // Seedance 2 / 2-fast / 2-mini: audio-only rejected; Seedance 2 forbids 1080p with reference_images
+  for (const id of ['seedance-2', 'seedance-2-fast', 'seedance-2-mini']) {
+    const adapter = getAdapter(id)!;
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Audio only', reference_audios: [refAud] }).ok,
+      false,
+      `${id} must reject audio-only reference_audios`,
+    );
+  }
+  const sd2 = getAdapter('seedance-2')!;
+  assert.equal(
+    sd2.validate({ model: 'seedance-2', prompt: 'Ref', resolution: '1080p', reference_images: [refImg] }).ok,
+    false,
+  );
+
+  // Seedance 2.5 / 2.6 / 2.6-flash: task_type edit omits duration & fixed aspect_ratio; reference requires refs
+  for (const id of ['seedance-2.5', 'seedance-2.6', 'seedance-2.6-flash']) {
+    const adapter = getAdapter(id)!;
+    assert.equal(adapter.validate({ model: id, prompt: 'Ref', task_type: 'reference' }).ok, false);
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', duration: 6, reference_videos: [refVid] }).ok,
+      false,
+    );
+    assert.equal(
+      adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', aspect_ratio: '16:9', reference_videos: [refVid] }).ok,
+      false,
+    );
+    const editOk = adapter.validate({ model: id, prompt: 'Edit', task_type: 'edit', reference_videos: [refVid] });
+    assert.equal(editOk.ok, true, `${id} edit without duration/aspect_ratio`);
+    if (editOk.ok) {
+      const built = await adapter.buildRequest(
+        {
+          id: JOB_1,
+          model: id,
+          provider: 'beatapi',
+          prompt: 'Edit',
+          seconds: editOk.spec.seconds,
+          resolution: editOk.spec.resolution,
+          aspect_ratio: editOk.spec.aspectRatio,
+          generate_audio: editOk.spec.generateAudio,
+          params_json: editOk.spec.params,
+          created_at: '2026-12-24T12:00:00.000Z',
+        },
+        { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://s/${k}` },
+        makeEnv(),
+      );
+      assert.equal('duration' in built.body, false, `${id} edit must omit duration`);
+      assert.equal('aspect_ratio' in built.body, false, `${id} edit must omit aspect_ratio`);
+    }
+  }
+});
