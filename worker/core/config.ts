@@ -59,6 +59,7 @@ export const TERMINAL_FAIL_STATUSES = new Set([
 
 export const DEFAULT_VIDEO_HOST_SUFFIXES = [
   '.piapi.ai',
+  '.theapi.app',
   '.beatapi.io',
   '.klingai.com',
   '.cloudfront.net',

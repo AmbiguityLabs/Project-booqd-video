@@ -730,3 +730,114 @@ test('invalid_cost from create_job returns 400 invalid_cost without calling prov
     },
   );
 });
+
+// ---------------------------------------------------------------------------
+// 7. Routing audit fixes: pre-debit key check, PiAPI theapi.app/video_url, explicit beatapi 480p
+// ---------------------------------------------------------------------------
+test('missing provider key fails closed before create_job debit', async () => {
+  const noPiEnv = makeEnv({ PIAPI_KEY: undefined });
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        postJobReq({ key: 'idem_no_pi_key', model: 'kling-v4.5-preview', prompt: 'Hi', duration: 5, resolution: '480p' }),
+        noPiEnv,
+      );
+      assert.equal(res.status, 500);
+      assert.equal(((await res.json()) as { error: string }).error, 'provider_config');
+      assert.equal(calls.some((c) => c.url.includes('create_job')), false);
+    },
+  );
+
+  const noBeatEnv = makeEnv({ BEATAPI_KEY: '' });
+  await withMockFetch(
+    (call) => {
+      const authRes = authHandler(call.url, call.headers);
+      if (authRes) return authRes;
+      if (call.url.endsWith('/rest/v1/rpc/hit_job_create')) return jsonRes(true);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        postJobReq({ key: 'idem_no_bt_key', model: 'kling-v4.5-preview', prompt: 'Hi', duration: 5, resolution: '1080p' }),
+        noBeatEnv,
+      );
+      assert.equal(res.status, 500);
+      assert.equal(((await res.json()) as { error: string }).error, 'provider_config');
+      assert.equal(calls.some((c) => c.url.includes('create_job')), false);
+    },
+  );
+});
+
+test('PiAPI completed output.video_url on img.theapi.app finishes job cleanly', async () => {
+  const env = makeEnv();
+  const piJob: JobRow = {
+    id: JOB_1,
+    user_id: USER_A,
+    model: 'kling-v4.5-preview',
+    provider: 'piapi',
+    seconds: 5,
+    resolution: '480p',
+    provider_task_id: 'pi_task_theapi',
+    params_json: {},
+  };
+
+  await withMockFetch(
+    (call) => {
+      if (call.url.endsWith('/rest/v1/rpc/claim_running_batch')) return jsonRes([piJob]);
+      if (call.method === 'PATCH' && call.url.includes('/rest/v1/jobs')) return jsonRes([]);
+      if (call.method === 'GET' && call.url.includes('status=eq.sending')) return jsonRes([]);
+      if (call.method === 'GET' && call.url.includes('status=eq.queued')) return jsonRes([]);
+      if (call.url === 'https://api.piapi.ai/api/v1/task/pi_task_theapi') {
+        return jsonRes({
+          data: { status: 'completed', output: { video_url: 'https://img.theapi.app/ephemeral/out.mp4' } },
+        });
+      }
+      if (call.url === 'https://img.theapi.app/ephemeral/out.mp4') {
+        return new Response(new Uint8Array([0, 0, 0, 24]), {
+          status: 200,
+          headers: { 'Content-Type': 'video/mp4', 'Content-Length': '4' },
+        });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/finish_job')) return jsonRes(true);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      await worker.scheduled({}, env);
+      const finishCall = calls.find((c) => c.url.endsWith('/rest/v1/rpc/finish_job'));
+      assert.ok(finishCall, 'finish_job should be called for img.theapi.app video_url');
+      assert.equal(
+        calls.some((c) => c.method === 'PATCH' && (c.body as { review_reason?: string })?.review_reason === 'invalid_provider_url'),
+        false,
+      );
+    },
+  );
+});
+
+test('explicit provider=beatapi 480p job without params.draft stays on BeatAPI', async () => {
+  const kling = getAdapter('kling-v4.5-preview')!;
+  const built = await kling.buildRequest(
+    {
+      id: JOB_1,
+      model: 'kling-v4.5-preview',
+      provider: 'beatapi',
+      prompt: 'Test',
+      seconds: 5,
+      resolution: '480p',
+      aspect_ratio: '16:9',
+      generate_audio: true,
+      params_json: {},
+      created_at: '2026-12-24T12:00:00.000Z',
+    },
+    { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://api.example.com/${k}` },
+    makeEnv(),
+  );
+  assert.equal(built.provider, 'beatapi');
+  assert.ok(built.url.includes('api.beatapi.io/v1/videos/tasks'));
+});
+

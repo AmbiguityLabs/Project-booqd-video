@@ -256,7 +256,7 @@ const klingV45Preview: ModelAdapter = {
     }
 
     // PiAPI hybrid 480p route (preserves expiring PiAPI credits; omits enable_audio/negative_prompt to avoid 10003)
-    if (job.provider === 'piapi' || (job.resolution === '480p' && !params.draft)) {
+    if (job.provider === 'piapi' || (!job.provider && job.resolution === '480p' && !params.draft)) {
       if (!env.PIAPI_KEY) throw new Error('missing_piapi_key');
       const piInput: Record<string, unknown> = {
         version: '4.5-preview',

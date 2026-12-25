@@ -49,15 +49,27 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
   const parsedCreatedMs = typeof job.created_at === 'string' ? Date.parse(job.created_at) : NaN;
   const createdAtMs = Number.isFinite(parsedCreatedMs) ? parsedCreatedMs : Date.now();
 
-  const built = await adapter.buildRequest(
-    job,
-    {
-      jobId: job.id,
-      createdAtMs,
-      signKey: (r2Key) => buildSignedInputUrl(env, r2Key, createdAtMs),
-    },
-    env,
-  );
+  let built;
+  try {
+    built = await adapter.buildRequest(
+      job,
+      {
+        jobId: job.id,
+        createdAtMs,
+        signKey: (r2Key) => buildSignedInputUrl(env, r2Key, createdAtMs),
+      },
+      env,
+    );
+  } catch (err) {
+    console.log('provider build request error', job.id, err instanceof Error ? err.message : String(err));
+    await patchJobs(
+      env,
+      `id=eq.${job.id}&review_reason=is.null`,
+      { review_reason: 'send_config_error' },
+      budget,
+    ).catch(() => {});
+    return;
+  }
 
   let res: Response;
   try {
@@ -158,6 +170,14 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     return jsonResponse(env, { error: validation.error, message: validation.message }, 400);
   }
   const spec = validation.spec;
+
+  // Fail closed BEFORE debiting the user or claiming the job if the routed provider key is missing.
+  if (spec.provider === 'piapi' && !env.PIAPI_KEY) {
+    return jsonResponse(env, { error: 'provider_config', message: 'PIAPI_KEY is not configured.' }, 500);
+  }
+  if (spec.provider === 'beatapi' && !env.BEATAPI_KEY) {
+    return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
+  }
 
   // For draft -> final jobs, never guess 5s: look up the real completed draft job owned by this user and matching model.
   if (typeof spec.params.draft_task_id === 'string' && spec.params.draft_task_id) {
@@ -387,7 +407,7 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
   const payload = (await res.json().catch(() => null)) as {
     data?: {
       status?: unknown;
-      output?: { url?: unknown; video?: unknown; media?: { url?: unknown }[] };
+      output?: { url?: unknown; video?: unknown; video_url?: unknown; media?: { url?: unknown }[] };
     };
   } | null;
   const t = payload?.data;
@@ -399,7 +419,7 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
   }
 
   const videoUrl = isPi
-    ? t?.output?.video
+    ? t?.output?.video || t?.output?.video_url
     : t?.output?.url || t?.output?.media?.[0]?.url;
 
   if (status !== (isPi ? 'completed' : 'succeeded') || typeof videoUrl !== 'string' || !videoUrl) return;
