@@ -124,6 +124,7 @@ function buildWorkerEnv(): Env {
     USE_FAIL_ORDER_RPC: process.env.USE_FAIL_ORDER_RPC?.trim() || undefined,
     ENABLE_MULTI_MODEL_RPC: process.env.ENABLE_MULTI_MODEL_RPC?.trim() || undefined,
     ALLOW_ALL_MODELS: process.env.ALLOW_ALL_MODELS?.trim() || undefined,
+    CREDITS_PER_USD: process.env.CREDITS_PER_USD?.trim() || undefined,
     MAX_VIDEO_MB: process.env.MAX_VIDEO_MB?.trim() || undefined,
   };
 }

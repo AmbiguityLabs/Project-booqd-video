@@ -29,8 +29,9 @@ export interface Env {
   ALLOWED_VIDEO_HOSTS?: string;
   REQUIRE_WEBHOOK_TIMESTAMP?: string;
   USE_FAIL_ORDER_RPC?: string;
-  ENABLE_MULTI_MODEL_RPC?: string; // Set "true" only AFTER running the DB migration that adds p_model/p_provider/p_params_json/p_estimated_usd
+  ENABLE_MULTI_MODEL_RPC?: string; // Set "true" only AFTER running the DB migration that adds p_model/p_provider/p_params_json/p_estimated_usd/p_cost
   ALLOW_ALL_MODELS?: string;       // Set "true" only alongside ENABLE_MULTI_MODEL_RPC="true" to unlock all 34 models
+  CREDITS_PER_USD?: string;        // Required when ENABLE_MULTI_MODEL_RPC="true" (positive number, includes your margin)
   MAX_VIDEO_MB?: string;           // Optional override for max streamed MP4 size (default: 100 MB)
 }
 

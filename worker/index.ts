@@ -3,6 +3,7 @@ import {
   INPUT_KEY_RE,
   STRICT_UUID_RE,
   TERMINAL_FAIL_STATUSES,
+  computeCreditCost,
   getBeatApiBaseUrl,
   isModelEnabled,
   isMultiModelRpcEnabled,
@@ -158,17 +159,21 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
   }
   const spec = validation.spec;
 
-  // For draft -> final jobs, never guess 5s: look up the real draft job duration owned by this user.
+  // For draft -> final jobs, never guess 5s: look up the real completed draft job owned by this user and matching model.
   if (typeof spec.params.draft_task_id === 'string' && spec.params.draft_task_id) {
     const draftTaskId = spec.params.draft_task_id;
     const [draftJob] = await db<JobRow[]>(
       env,
-      `jobs?provider_task_id=eq.${encodeURIComponent(draftTaskId)}&user_id=eq.${uid}&select=id,seconds,status,model`,
+      `jobs?provider_task_id=eq.${encodeURIComponent(draftTaskId)}&user_id=eq.${uid}&select=id,seconds,status,model,params_json`,
     );
-    if (!draftJob || draftJob.status !== 'done') {
+    const isDraftRow = Boolean((draftJob?.params_json as { draft?: unknown } | null)?.draft);
+    if (!draftJob || draftJob.status !== 'done' || draftJob.model !== spec.model || !isDraftRow) {
       return jsonResponse(
         env,
-        { error: 'draft_not_found', message: 'Completed draft job not found for this user.' },
+        {
+          error: 'invalid_draft',
+          message: 'Source job must be your completed draft of the same model.',
+        },
         400,
       );
     }
@@ -204,6 +209,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
   const startKey = spec.inputImageKeys[0] ?? null;
   const endKey = spec.inputImageKeys[1] ?? null;
 
+  let cost: number | null = null;
   const rpcArgs: Record<string, unknown> = {
     p_user: uid,
     p_key: key,
@@ -211,12 +217,21 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     p_seconds: spec.seconds,
     p_res: spec.resolution,
     p_mode: spec.mode,
-    p_aspect_ratio: spec.aspectRatio || '16:9',
+    p_aspect_ratio: isMultiModelRpcEnabled(env) ? spec.aspectRatio : spec.aspectRatio || '16:9',
     p_start_image_key: startKey,
     p_end_image_key: endKey,
     p_generate_audio: spec.generateAudio !== false,
   };
   if (isMultiModelRpcEnabled(env)) {
+    cost = computeCreditCost(spec.estimatedUsd, env);
+    if (cost === null) {
+      return jsonResponse(
+        env,
+        { error: 'pricing_config', message: 'CREDITS_PER_USD must be set to a positive number.' },
+        500,
+      );
+    }
+    rpcArgs.p_cost = cost;
     rpcArgs.p_model = spec.model;
     rpcArgs.p_provider = spec.provider;
     rpcArgs.p_params_json = spec.params;
@@ -228,7 +243,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     id = await rpc<string>(env, 'create_job', rpcArgs);
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    const code = ['no_balance', 'key_reused'].find((c) => msg.includes(c));
+    const code = ['no_balance', 'key_reused', 'invalid_cost'].find((c) => msg.includes(c));
     if (!code) throw err;
     return jsonResponse(env, { error: code }, 400);
   }
@@ -255,6 +270,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     model: spec.model,
     provider: spec.provider,
     estimated_usd: spec.estimatedUsd,
+    ...(cost !== null ? { cost } : {}),
   });
 }
 
@@ -263,15 +279,30 @@ async function handleReadJobOrVideo(req: Request, env: Env, kind: 'jobs' | 'vide
   const uid = await authenticatedUserId(req, env);
   if (!uid) return jsonResponse(env, { error: 'login' }, 401);
 
+  const extraJobCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json,provider_task_id' : '';
   const [job] = await db<JobRow[]>(
     env,
-    `jobs?id=eq.${id}&user_id=eq.${uid}&select=id,status,video_key,cost,review_reason`,
+    `jobs?id=eq.${id}&user_id=eq.${uid}&select=id,status,video_key,cost,review_reason${extraJobCols}`,
   );
   if (!job) return jsonResponse(env, { error: 'not_found' }, 404);
 
   if (kind === 'jobs') {
-    const { review_reason, ...rest } = job;
-    return jsonResponse(env, { ...rest, review: Boolean(review_reason) });
+    const isDraftJob = Boolean((job.params_json as { draft?: unknown } | null)?.draft);
+    const canExposeDraftTaskId =
+      job.status === 'done' && isDraftJob && typeof job.provider_task_id === 'string' && job.provider_task_id.length > 0;
+    const responseBody: Record<string, unknown> = {
+      id: job.id,
+      status: job.status,
+      video_key: job.video_key,
+      cost: job.cost,
+      review: Boolean(job.review_reason),
+    };
+    if (isMultiModelRpcEnabled(env)) {
+      responseBody.model = job.model ?? null;
+      responseBody.provider = job.provider ?? null;
+      responseBody.draft_task_id = canExposeDraftTaskId ? job.provider_task_id : null;
+    }
+    return jsonResponse(env, responseBody);
   }
 
   if (job.status !== 'done' || typeof job.video_key !== 'string' || !job.video_key.startsWith(`${uid}/`)) {

@@ -8,6 +8,7 @@
     "build": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.js",
     "build:worker": "esbuild worker/index.ts --bundle --platform=neutral --format=esm --target=es2022 --outfile=dist/worker.js",
     "deploy:worker": "tsx scripts/deploy-worker.ts",
+    "test": "tsx --test tests/worker.test.ts",
     "start": "node dist/server.js",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"

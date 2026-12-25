@@ -27,6 +27,15 @@ export function getMaxVideoBytes(env: Env): number {
   return MAX_VIDEO_BYTES;
 }
 
+export function computeCreditCost(estimatedUsd: number, env: Env): number | null {
+  const rawRate = env.CREDITS_PER_USD?.trim() || '';
+  const rate = Number(rawRate);
+  if (!rawRate || !Number.isFinite(rate) || rate <= 0) return null;
+  if (!Number.isFinite(estimatedUsd) || estimatedUsd <= 0) return null;
+  const cost = Math.ceil(estimatedUsd * rate);
+  return Number.isSafeInteger(cost) && cost > 0 ? cost : null;
+}
+
 export const STRICT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const INPUT_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp)$/i;
 export const INPUT_KEY_RE =
