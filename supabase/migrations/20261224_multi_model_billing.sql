@@ -1,6 +1,9 @@
 -- =============================================================================
 -- Migration: 20261224_multi_model_billing.sql
--- STATUS: TEMPLATE — DO NOT RUN WITHOUT RECONCILING AGAINST LIVE DB FIRST.
+-- STATUS: TEMPLATE — DO NOT RUN ON THE EXISTING LIVE SUPABASE DATABASE.
+--   The live DB already has its own schema (`job_hits`, `stamp_job_status`,
+--   and migration `flag_double_payment_and_harden_grants`). Do NOT execute this
+--   migration against that database.
 --
 -- MANDATORY PRE-FLIGHT CHECK (read live definitions BEFORE replacing anything):
 --   Live Supabase credentials were not available in this environment.
@@ -101,7 +104,10 @@ ALTER TABLE public.jobs
   ADD COLUMN IF NOT EXISTS model text,
   ADD COLUMN IF NOT EXISTS provider text,
   ADD COLUMN IF NOT EXISTS params_json jsonb NOT NULL DEFAULT '{}'::jsonb,
-  ADD COLUMN IF NOT EXISTS estimated_usd numeric(10, 4);
+  ADD COLUMN IF NOT EXISTS estimated_usd numeric(10, 4),
+  ADD COLUMN IF NOT EXISTS actual_usd numeric(10, 4),
+  ADD COLUMN IF NOT EXISTS actual_billable_seconds numeric(10, 2),
+  ADD COLUMN IF NOT EXISTS refunded_credits integer NOT NULL DEFAULT 0;
 
 -- 2. Backfill existing legacy rows safely (Kling 4.5 Preview)
 UPDATE public.jobs
@@ -178,7 +184,42 @@ ALTER TABLE public.jobs
   ),
   ADD CONSTRAINT jobs_cost_positive_check CHECK (
     cost IS NULL OR cost > 0
+  ),
+  ADD CONSTRAINT jobs_actual_usd_check CHECK (
+    actual_usd IS NULL OR actual_usd >= 0
+  ),
+  ADD CONSTRAINT jobs_actual_billable_seconds_check CHECK (
+    actual_billable_seconds IS NULL OR actual_billable_seconds > 0
+  ),
+  ADD CONSTRAINT jobs_refunded_credits_check CHECK (
+    refunded_credits >= 0
   );
+
+-- 4b. Allow 'job_usage_refund' on public.ledger and enforce at most one usage refund per job
+DO $$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.ledger'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ~* '\yreason\y'
+  LOOP
+    EXECUTE format('ALTER TABLE public.ledger DROP CONSTRAINT IF EXISTS %I', r.conname);
+  END LOOP;
+END
+$$;
+
+ALTER TABLE public.ledger
+  ADD CONSTRAINT ledger_reason_check CHECK (
+    reason IN ('topup', 'job_debit', 'job_refund', 'job_usage_refund')
+  );
+
+CREATE UNIQUE INDEX IF NOT EXISTS ledger_one_usage_refund_per_job_idx
+  ON public.ledger (job_id)
+  WHERE reason = 'job_usage_refund';
 
 -- 5. Drop ALL prior create_job overloads to eliminate PostgREST overload ambiguity
 DO $$
@@ -377,7 +418,9 @@ RETURNS TABLE (
   created_at timestamptz,
   model text,
   provider text,
-  params_json jsonb
+  params_json jsonb,
+  cost integer,
+  estimated_usd numeric(10, 4)
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -417,7 +460,9 @@ BEGIN
     u.created_at,
     u.model,
     u.provider,
-    u.params_json
+    u.params_json,
+    u.cost,
+    u.estimated_usd
   FROM updated u;
 END;
 $$;
@@ -532,5 +577,81 @@ $$;
 
 REVOKE ALL ON FUNCTION public.finish_job(uuid, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.finish_job(uuid, text) TO service_role;
+
+-- 10. Opt-in idempotent usage reconciliation RPC (called only when ENABLE_USAGE_RECONCILIATION=true)
+DROP FUNCTION IF EXISTS public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean);
+
+CREATE OR REPLACE FUNCTION public.reconcile_job_usage(
+  p_job uuid,
+  p_actual_usd numeric,
+  p_billable_seconds numeric DEFAULT NULL,
+  p_refund_credits integer DEFAULT 0,
+  p_undercharged boolean DEFAULT false
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_job public.jobs%ROWTYPE;
+  v_applied integer := 0;
+  v_req_refund integer := GREATEST(0, COALESCE(p_refund_credits, 0));
+BEGIN
+  IF p_actual_usd IS NOT NULL AND p_actual_usd < 0 THEN
+    RAISE EXCEPTION 'invalid_cost';
+  END IF;
+  IF p_billable_seconds IS NOT NULL AND p_billable_seconds <= 0 THEN
+    RAISE EXCEPTION 'input';
+  END IF;
+  IF p_refund_credits IS NOT NULL AND p_refund_credits < 0 THEN
+    RAISE EXCEPTION 'invalid_cost';
+  END IF;
+
+  SELECT *
+    INTO v_job
+  FROM public.jobs
+  WHERE id = p_job
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_job.status <> 'done' THEN
+    RETURN 0;
+  END IF;
+
+  IF v_req_refund > 0
+     AND COALESCE(v_job.cost, 0) > 1
+     AND COALESCE(v_job.refunded_credits, 0) = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM public.ledger
+       WHERE job_id = v_job.id AND reason = 'job_usage_refund'
+     ) THEN
+    v_applied := LEAST(v_req_refund, v_job.cost - 1);
+    IF v_applied > 0 THEN
+      -- RECONCILE: verify live public.wallets columns/constraints
+      UPDATE public.wallets
+         SET balance = balance + v_applied
+       WHERE user_id = v_job.user_id;
+
+      INSERT INTO public.ledger (user_id, job_id, amount, reason)
+      VALUES (v_job.user_id, v_job.id, v_applied, 'job_usage_refund');
+    END IF;
+  END IF;
+
+  UPDATE public.jobs
+     SET actual_usd = COALESCE(actual_usd, p_actual_usd),
+         actual_billable_seconds = COALESCE(actual_billable_seconds, p_billable_seconds),
+         refunded_credits = refunded_credits + v_applied,
+         review_reason = CASE
+           WHEN p_undercharged THEN COALESCE(review_reason, 'undercharged_usage')
+           ELSE review_reason
+         END
+   WHERE id = v_job.id;
+
+  RETURN v_applied;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean) TO service_role;
 
 COMMIT;

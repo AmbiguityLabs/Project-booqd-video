@@ -5,8 +5,8 @@ export function corsHeaders(env: Env, extraHeaders: Record<string, string> = {})
   return {
     'Access-Control-Allow-Origin': env.SITE_URL,
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, HEAD, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range, Idempotency-Key, X-Deploy-Key',
-    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+    'Access-Control-Allow-Headers': 'Authorization, X-API-Key, Content-Type, Range, Idempotency-Key, X-Deploy-Key, X-Request-Id',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, X-Request-Id, X-API-Version',
     Vary: 'Origin',
     ...extraHeaders,
   };
@@ -29,8 +29,9 @@ export function jsonResponse(
 }
 
 export function isPrivateOrBlockedHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (
+    !lower ||
     lower === 'localhost' ||
     lower === '0.0.0.0' ||
     lower === '::' ||
@@ -38,17 +39,37 @@ export function isPrivateOrBlockedHost(hostname: string): boolean {
     lower.endsWith('.localhost') ||
     lower.endsWith('.internal') ||
     lower.endsWith('.local') ||
-    lower === 'metadata.google.internal'
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata'
   ) {
     return true;
   }
-  if (/^127\./.test(lower) || /^10\./.test(lower) || /^169\.254\./.test(lower) || /^192\.168\./.test(lower)) {
+  // Block non-dotted decimal, hex, and octal-style IPv4 host representations
+  if (/^\d+$/.test(lower) || /^0x[0-9a-f]+$/i.test(lower) || /^0[0-7]+\./.test(lower)) {
+    return true;
+  }
+  // Block IPv4-mapped and IPv4-compatible IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:7f00:1)
+  if (lower.startsWith('::ffff:') || lower.startsWith('0:0:0:0:0:ffff:') || lower.startsWith('::')) {
+    return true;
+  }
+  if (
+    /^127\./.test(lower) ||
+    /^0\./.test(lower) ||
+    /^10\./.test(lower) ||
+    /^169\.254\./.test(lower) ||
+    /^192\.168\./.test(lower) ||
+    /^192\.0\.0\./.test(lower)
+  ) {
     return true;
   }
   if (/^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(lower)) {
     return true;
   }
-  if (/^(fc|fd|fe80)/i.test(lower)) {
+  // Carrier-grade NAT (100.64.0.0/10) and benchmarking (198.18.0.0/15)
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(lower) || /^198\.1[89]\./.test(lower)) {
+    return true;
+  }
+  if (/^(fc|fd|fe80|ff)/i.test(lower)) {
     return true;
   }
   return false;

@@ -81,6 +81,16 @@ function createWanAdapter(id: 'wan-3.0' | 'wan-3.0-prime'): ModelAdapter {
       const params: Record<string, unknown> = {};
       const allR2Keys: string[] = [...imgCheck.r2Keys];
 
+      // Official BeatAPI rule: wan-3.0 and wan-3.0-prime reject reference_images (HTTP 400).
+      // Single/multi frames go in `images`; reference_* supports only video/audio clips.
+      if (input.reference_images !== undefined) {
+        return {
+          ok: false,
+          error: 'input',
+          message: `${id} does not support reference_images; use images for frames or happywan for reference_images`,
+        };
+      }
+
       let refVidCount = 0;
       let refAudCount = 0;
       if (input.reference_videos !== undefined) {

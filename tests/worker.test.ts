@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../worker/index.ts';
+import { computeUsageReconciliation, fetchLiveVideoMetadata } from '../worker/core/beatapi-platform.ts';
 import { getAdapter } from '../worker/core/registry.ts';
 import type { Env, JobRow, R2BucketLike } from '../worker/types.ts';
 
@@ -9,7 +10,7 @@ const USER_B = '22222222-2222-4222-8222-222222222222';
 const JOB_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const JOB_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const DRAFT_TASK_ID = 'task_0123456789abcdef0123456789abcdef';
-const TEST_CREDITS_PER_USD = 100; // Test fixture rate only; real value lives in env.CREDITS_PER_USD
+const TEST_CREDITS_PER_USD = 150_000; // Test fixture rate inside 120,000..500,000; real value lives in env.CREDITS_PER_USD
 
 function makeR2(): R2BucketLike {
   const store = new Map<string, Uint8Array>();
@@ -996,7 +997,10 @@ test('POST /uploads and GET /inputs/:uid/:file handle image, video, and audio wi
   const wavBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 36, 0, 0, 0, 0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20]);
 
   await withMockFetch(
-    (call) => authHandler(call.url, call.headers) || jsonRes({ error: 'unexpected' }, 500),
+    (call) => {
+      if (call.url.endsWith('/rest/v1/rpc/hit_upload')) return jsonRes(true);
+      return authHandler(call.url, call.headers) || jsonRes({ error: 'unexpected' }, 500);
+    },
     async () => {
       for (const sample of [
         { name: 'png', bytes: pngBytes, expectedKind: 'image', expectedMime: 'image/png' },
@@ -1320,8 +1324,8 @@ test('gemini-omni-1.2-flash uses live BeatAPI pricing (-57% drop verified from b
   }
 });
 
-test('CREDITS_PER_USD rejects unsafe rates outside 50..10000 before debit', async () => {
-  for (const badRate of ['1', '49', '10001']) {
+test('CREDITS_PER_USD rejects unsafe rates outside 120000..500000 before debit', async () => {
+  for (const badRate of ['1', '100', '119999', '500001']) {
     await withMockFetch(
       (call) => {
         const authRes = authHandler(call.url, call.headers);
@@ -1373,6 +1377,7 @@ test('POST /uploads enforces per-user rate limit (20/min) without blocking other
 
   await withMockFetch(
     (call) => {
+      if (call.url.endsWith('/rest/v1/rpc/hit_upload')) return jsonRes(true);
       if (call.url === 'https://mock.supabase.co/auth/v1/user') {
         const auth = call.headers['authorization'] || '';
         if (auth.includes('spam-token')) return jsonRes({ id: spamUser });
@@ -2264,5 +2269,373 @@ test('/ai/* blocks unbilled non-admin paid & realtime access, allows *-free text
       assert.equal(rtGet.headers.get('Cache-Control'), 'no-store');
     },
   );
+});
+
+test('usage reconciliation: computes refunds/undercharges accurately, handles opt-in RPC and failure resilience', async () => {
+  const env = makeEnv({ ENABLE_USAGE_RECONCILIATION: 'true' });
+  const envOff = makeEnv({ ENABLE_USAGE_RECONCILIATION: 'false' });
+
+  // Pure helper checks (TEST_CREDITS_PER_USD = 150_000)
+  const over = computeUsageReconciliation(
+    { cost: 200_000 },
+    { credits_reserved: 1.5, credits_charged: 1.2, credits_settled: 1.0, credits_refunded: null, billable_duration_seconds: 5 },
+    env,
+  );
+  assert.equal(over.actualUsd, 1.0);
+  assert.equal(over.actualCredits, 150_000);
+  assert.equal(over.refundCredits, 50_000);
+  assert.equal(over.undercharged, false);
+  assert.equal(over.billableSeconds, 5);
+
+  // Cap refund at cost - 1 so completed job never becomes free
+  const tinyActual = computeUsageReconciliation(
+    { cost: 10 },
+    { credits_reserved: null, credits_charged: 0.000001, credits_settled: null, credits_refunded: null, billable_duration_seconds: null },
+    env,
+  );
+  assert.equal(tinyActual.refundCredits, 9);
+
+  // Ignore invalid / non-positive values
+  const invalidUsage = computeUsageReconciliation(
+    { cost: 100 },
+    { credits_reserved: null, credits_charged: -1, credits_settled: 0, credits_refunded: null, billable_duration_seconds: -5 },
+    env,
+  );
+  assert.equal(invalidUsage.actualUsd, null);
+  assert.equal(invalidUsage.refundCredits, 0);
+  assert.equal(invalidUsage.billableSeconds, null);
+
+  // Undercharge flagged when actual > reserved
+  const under = computeUsageReconciliation(
+    { cost: 100_000 },
+    { credits_reserved: null, credits_charged: null, credits_settled: 1.0, credits_refunded: null, billable_duration_seconds: 8 },
+    env,
+  );
+  assert.equal(under.undercharged, true);
+  assert.equal(under.refundCredits, 0);
+
+  // Webhook with ENABLE_USAGE_RECONCILIATION='true' invokes reconcile_job_usage with exact refund
+  const secret = 'whsec_recon_test_secret';
+  const nowSec = String(Math.floor(Date.now() / 1000));
+  const mp4Bytes = new Uint8Array([0, 0, 0, 20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const reconPayload = JSON.stringify({
+    id: 'evt_recon_ok_1',
+    type: 'task.succeeded',
+    data: {
+      id: DRAFT_TASK_ID,
+      status: 'succeeded',
+      output: { url: 'https://cdn.beatapi.io/out/recon.mp4' },
+      usage: { credits_settled: 1.0, credits_charged: 1.2, billable_duration_seconds: 6 },
+    },
+  });
+  const reconSig = await signBeatApiWebhook(secret, nowSec, reconPayload);
+  const webhookEnv = makeEnv({ ENABLE_USAGE_RECONCILIATION: 'true', BEATAPI_WEBHOOK_SECRET: secret });
+
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes(`provider_task_id=eq.${DRAFT_TASK_ID}`)) {
+        return jsonRes([
+          {
+            id: JOB_1,
+            user_id: USER_A,
+            model: 'kling-v4.5-preview',
+            provider: 'beatapi',
+            status: 'running',
+            seconds: 8,
+            resolution: '1080p',
+            cost: 200_000,
+            estimated_usd: 1.3333,
+            params_json: {},
+            provider_task_id: DRAFT_TASK_ID,
+          },
+        ]);
+      }
+      if (call.url === 'https://cdn.beatapi.io/out/recon.mp4') {
+        return new Response(mp4Bytes, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/finish_job')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/reconcile_job_usage')) return jsonRes(50_000);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        new Request('https://api.example.com/webhook/beatapi', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-beatapi-event': 'task.succeeded',
+            'x-beatapi-timestamp': nowSec,
+            'x-beatapi-signature': reconSig,
+          },
+          body: reconPayload,
+        }),
+        webhookEnv,
+      );
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as { action: string; actual_usd: number; refunded_credits: number };
+      assert.equal(json.action, 'done');
+      assert.equal(json.actual_usd, 1.0);
+      assert.equal(json.refunded_credits, 50_000);
+      const recCall = calls.find((c) => c.url.endsWith('/rest/v1/rpc/reconcile_job_usage'));
+      assert.ok(recCall);
+      assert.deepEqual(recCall.body, {
+        p_job: JOB_1,
+        p_actual_usd: 1.0,
+        p_billable_seconds: 6,
+        p_refund_credits: 50_000,
+        p_undercharged: false,
+      });
+    },
+  );
+
+  // Undercharge with flag OFF patches review_reason='undercharged_usage' without calling RPC
+  const underPayload = JSON.stringify({
+    id: 'evt_recon_under_1',
+    type: 'task.succeeded',
+    data: {
+      id: DRAFT_TASK_ID,
+      status: 'succeeded',
+      output: { url: 'https://cdn.beatapi.io/out/under.mp4' },
+      usage: { credits_settled: 1.0, billable_duration_seconds: 8 },
+    },
+  });
+  const underSig = await signBeatApiWebhook(secret, nowSec, underPayload);
+  const webhookEnvOff = { ...envOff, BEATAPI_WEBHOOK_SECRET: secret };
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes(`provider_task_id=eq.${DRAFT_TASK_ID}`)) {
+        return jsonRes([
+          {
+            id: JOB_2,
+            user_id: USER_A,
+            model: 'kling-v4.5-preview',
+            provider: 'beatapi',
+            status: 'running',
+            seconds: 8,
+            resolution: '1080p',
+            cost: 100_000,
+            estimated_usd: 0.6667,
+            params_json: {},
+            provider_task_id: DRAFT_TASK_ID,
+          },
+        ]);
+      }
+      if (call.url === 'https://cdn.beatapi.io/out/under.mp4') {
+        return new Response(mp4Bytes, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/finish_job')) return jsonRes(true);
+      if (call.method === 'PATCH' && call.url.includes(`id=eq.${JOB_2}`)) return jsonRes([]);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async (calls) => {
+      const res = await worker.fetch(
+        new Request('https://api.example.com/webhook/beatapi', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-beatapi-event': 'task.succeeded',
+            'x-beatapi-timestamp': nowSec,
+            'x-beatapi-signature': underSig,
+          },
+          body: underPayload,
+        }),
+        webhookEnvOff,
+      );
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as { action: string; undercharged?: boolean; refunded_credits?: number };
+      assert.equal(json.action, 'done');
+      assert.equal(json.undercharged, true);
+      assert.equal(json.refunded_credits, 0);
+      assert.equal(calls.some((c) => c.url.endsWith('/rest/v1/rpc/reconcile_job_usage')), false);
+      const patch = calls.find((c) => c.method === 'PATCH' && c.url.includes(`id=eq.${JOB_2}`));
+      assert.ok(patch);
+      assert.deepEqual(patch.body, { review_reason: 'undercharged_usage' });
+    },
+  );
+
+  // RPC failure must still deliver finished video cleanly
+  const failRpcPayload = JSON.stringify({
+    id: 'evt_recon_rpcfail_1',
+    type: 'task.succeeded',
+    data: {
+      id: DRAFT_TASK_ID,
+      status: 'succeeded',
+      output: { url: 'https://cdn.beatapi.io/out/rpcfail.mp4' },
+      usage: { credits_settled: 0.8 },
+    },
+  });
+  const failRpcSig = await signBeatApiWebhook(secret, nowSec, failRpcPayload);
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes(`provider_task_id=eq.${DRAFT_TASK_ID}`)) {
+        return jsonRes([
+          {
+            id: JOB_1,
+            user_id: USER_A,
+            model: 'kling-v4.5-preview',
+            provider: 'beatapi',
+            status: 'running',
+            seconds: 8,
+            resolution: '1080p',
+            cost: 200_000,
+            params_json: {},
+            provider_task_id: DRAFT_TASK_ID,
+          },
+        ]);
+      }
+      if (call.url === 'https://cdn.beatapi.io/out/rpcfail.mp4') {
+        return new Response(mp4Bytes, { status: 200, headers: { 'Content-Type': 'video/mp4' } });
+      }
+      if (call.url.endsWith('/rest/v1/rpc/finish_job')) return jsonRes(true);
+      if (call.url.endsWith('/rest/v1/rpc/reconcile_job_usage')) return jsonRes({ message: 'missing function' }, 404);
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request('https://api.example.com/webhook/beatapi', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-beatapi-event': 'task.succeeded',
+            'x-beatapi-timestamp': nowSec,
+            'x-beatapi-signature': failRpcSig,
+          },
+          body: failRpcPayload,
+        }),
+        webhookEnv,
+      );
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as { action: string; refunded_credits: number };
+      assert.equal(json.action, 'done');
+      assert.equal(json.refunded_credits, 0);
+    },
+  );
+});
+
+test('fetchLiveVideoMetadata avoids prefix collisions between sibling model IDs', async () => {
+  const env = makeEnv({ BEATAPI_BASE_URL: 'https://api-asia.beatapi.io/v1' });
+  await withMockFetch(
+    (call) => {
+      if (call.url.includes('/media/models?media_type=video')) {
+        return jsonRes({
+          data: {
+            data: [
+              { id: 'kling-v4' },
+              { id: 'kling-v4-flash' },
+              { id: 'happywan' },
+              { id: 'happywan-beta' },
+            ],
+          },
+        });
+      }
+      if (call.url.includes('/pricing')) {
+        return jsonRes({
+          data: {
+            groups: [
+              {
+                model: 'Kling V4 Flash Series',
+                category: 'video',
+                specs: [{ id: 'kling-v4-flash-720p', spec: '720p', beatapiUsd: 0.0799, official: 0.12 }],
+              },
+              {
+                model: 'HappyWan Beta Series',
+                category: 'video',
+                specs: [{ id: 'happywan-beta-720p', spec: '720p', beatapiUsd: 1.95, official: null }],
+              },
+            ],
+          },
+        });
+      }
+      return jsonRes({ error: 'unexpected', url: call.url }, 500);
+    },
+    async () => {
+      const meta = await fetchLiveVideoMetadata(env);
+      assert.deepEqual(meta.get('kling-v4')?.live_pricing, []);
+      assert.equal(meta.get('kling-v4-flash')?.live_pricing[0]?.beatapiUsd, 0.0799);
+      assert.deepEqual(meta.get('happywan')?.live_pricing, []);
+      assert.equal(meta.get('happywan-beta')?.live_pricing[0]?.beatapiUsd, 1.95);
+    },
+  );
+});
+
+test('official BeatAPI doc guards: wan reference_images, kling-v4 unsupported fields, grok & minimax native audio', async () => {
+  const refImg = `inputs/${USER_A}/11111111-1111-4111-8111-aaaaaaaaaaaa.png`;
+  const refVid = `inputs/${USER_A}/22222222-2222-4222-8222-bbbbbbbbbbbb.mp4`;
+  const refAud = `inputs/${USER_A}/33333333-3333-4333-8333-cccccccccccc.mp3`;
+
+  // wan-3.0 and wan-3.0-prime must reject reference_images
+  for (const id of ['wan-3.0', 'wan-3.0-prime']) {
+    const adapter = getAdapter(id)!;
+    const res = adapter.validate({ model: id, prompt: 'Test', duration: 5, reference_images: [refImg] });
+    assert.equal(res.ok, false, `${id} must reject reference_images`);
+    if (!res.ok) assert.match(res.message, /reference_images/);
+  }
+
+  // kling-v4 must reject generate_audio, sound, negative_prompt, and seed
+  const klingV4 = getAdapter('kling-v4')!;
+  for (const badField of [
+    { generate_audio: true },
+    { sound: true },
+    { negative_prompt: 'blur' },
+    { seed: 42 },
+  ]) {
+    const res = klingV4.validate({ model: 'kling-v4', prompt: 'Ocean', duration: 5, ...badField });
+    assert.equal(res.ok, false, `kling-v4 must reject ${Object.keys(badField)[0]}`);
+  }
+
+  // grok-imagine-video-1.5 reports generateAudio: true, rejects reference_videos/audios, never sends generate_audio
+  const env = makeEnv();
+  const grok = getAdapter('grok-imagine-video-1.5')!;
+  assert.equal(grok.validate({ model: 'grok-imagine-video-1.5', prompt: 'Wave', reference_videos: [refVid] }).ok, false);
+  assert.equal(grok.validate({ model: 'grok-imagine-video-1.5', prompt: 'Wave', reference_audios: [refAud] }).ok, false);
+  const grokOk = grok.validate({ model: 'grok-imagine-video-1.5', prompt: 'Wave', duration: 5 });
+  assert.equal(grokOk.ok, true);
+  if (grokOk.ok) {
+    assert.equal(grokOk.spec.generateAudio, true);
+    const built = await grok.buildRequest(
+      {
+        id: JOB_1,
+        model: 'grok-imagine-video-1.5',
+        provider: 'beatapi',
+        prompt: grokOk.spec.prompt,
+        seconds: grokOk.spec.seconds,
+        resolution: grokOk.spec.resolution,
+        aspect_ratio: grokOk.spec.aspectRatio,
+        generate_audio: grokOk.spec.generateAudio,
+        params_json: grokOk.spec.params,
+        created_at: '2026-12-24T12:00:00.000Z',
+      },
+      { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://s/${k}` },
+      env,
+    );
+    assert.equal('generate_audio' in built.body, false);
+  }
+
+  // minimax-h3 and minimax-h3-fast report generateAudio: true without sending generate_audio in body
+  for (const id of ['minimax-h3', 'minimax-h3-fast']) {
+    const adapter = getAdapter(id)!;
+    const ok = adapter.validate({ model: id, prompt: 'City rain', duration: 5 });
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(ok.spec.generateAudio, true);
+      const built = await adapter.buildRequest(
+        {
+          id: JOB_1,
+          model: id,
+          provider: 'beatapi',
+          prompt: ok.spec.prompt,
+          seconds: ok.spec.seconds,
+          resolution: ok.spec.resolution,
+          aspect_ratio: ok.spec.aspectRatio,
+          generate_audio: ok.spec.generateAudio,
+          params_json: ok.spec.params,
+          created_at: '2026-12-24T12:00:00.000Z',
+        },
+        { jobId: JOB_1, createdAtMs: Date.now(), signKey: async (k) => `https://s/${k}` },
+        env,
+      );
+      assert.equal('generate_audio' in built.body, false);
+    }
+  }
 });
 

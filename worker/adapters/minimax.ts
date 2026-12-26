@@ -282,7 +282,9 @@ function createMinimaxAdapter(cfg: MinimaxConfig): ModelAdapter {
           seconds,
           resolution: res,
           aspectRatio,
-          generateAudio: null,
+          // Official MiniMax H3 docs: synchronized 32kHz stereo audio is natively generated in one pass.
+          // Do NOT send undocumented `generate_audio` in buildRequest.
+          generateAudio: true,
           inputImageKeys: Array.from(new Set(allR2Keys)),
           params,
           estimatedUsd: roundUsd(estimatedUsd),

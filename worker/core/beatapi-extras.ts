@@ -4,9 +4,10 @@ import {
   getBeatApiBaseUrl,
   isBeatApiExtrasEnabled,
 } from './config.ts';
-import { authenticatedUserId, rpc } from './db.ts';
+import { requireAuth, rpc } from './db.ts';
 import { isPublicHttpsUrl, jsonResponse } from './http.ts';
 import { resolveBeatApiCallbackUrl, verifyAdminKey } from './beatapi-platform.ts';
+import { validateChatMessages } from './schema-validator.ts';
 
 /**
  * Exposes all remaining BeatAPI APIs on the same BEATAPI_KEY with exact official validation:
@@ -69,8 +70,11 @@ async function authorizeExtras(
     return { ok: true, isAdmin: true, uid: null };
   }
 
-  const uid = await authenticatedUserId(req, env);
-  if (!uid) return { ok: false, res: jsonResponse(env, { error: 'login' }, 401) };
+  const auth = await requireAuth(req, env, allowFreeUserWithoutFlag ? 'generate' : undefined);
+  if (!auth.ok) {
+    return { ok: false, res: jsonResponse(env, { error: auth.code, message: auth.message }, auth.status) };
+  }
+  const uid = auth.principal.userId;
 
   if (!allowFreeUserWithoutFlag) {
     if (!isBeatApiExtrasEnabled(env)) {
@@ -80,7 +84,7 @@ async function authorizeExtras(
           env,
           {
             error: 'extras_disabled',
-            message: 'Set ENABLE_BEATAPI_EXTRAS="true" (or pass DEPLOY_ADMIN_KEY) to enable BeatAPI extra endpoints.',
+            message: 'This feature is currently disabled.',
           },
           403,
         ),
@@ -95,8 +99,7 @@ async function authorizeExtras(
         env,
         {
           error: 'billing_required',
-          message:
-            'Paid /ai/* routes and realtime sessions are admin-only (DEPLOY_ADMIN_KEY) until per-endpoint credit billing and owner verification are configured.',
+          message: 'This feature requires an active billing plan or administrator access.',
         },
         403,
       ),
@@ -123,7 +126,7 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
   if (!auth.ok) return auth.res;
 
   if (!env.BEATAPI_KEY) {
-    return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
+    return jsonResponse(env, { error: 'provider_config', message: 'This service is temporarily unavailable. Please try again shortly.' }, 500);
   }
 
   const base = getBeatApiBaseUrl(env);
@@ -199,7 +202,7 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
 
   // 3) Text API (POST /v1/chat/completions) — strictly allowlists the 4 *-free models for non-admin users
   if (req.method === 'POST' && subPath === 'text') {
-    const body = (await req.json().catch(() => null)) as { model?: unknown; messages?: unknown; stream?: unknown } | null;
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body || typeof body.model !== 'string' || !Array.isArray(body.messages) || body.messages.length === 0) {
       return jsonResponse(env, { error: 'input', message: 'model and non-empty messages array are required' }, 400);
     }
@@ -208,7 +211,7 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
         env,
         {
           error: 'model_disabled',
-          message: `Only free text models (${Array.from(FREE_TEXT_MODELS).join(', ')}) are open to non-admin callers.`,
+          message: `Only free text models (${Array.from(FREE_TEXT_MODELS).join(', ')}) are available for standard accounts.`,
         },
         403,
       );
@@ -216,10 +219,38 @@ export async function handleBeatApiExtras(req: Request, env: Env, subPath: strin
     if (body.stream === true) {
       return jsonResponse(env, { error: 'input', message: 'stream=true is not enabled on this proxy; omit stream' }, 400);
     }
+    const msgCheck = validateChatMessages(body.messages);
+    if (!msgCheck.ok) {
+      return jsonResponse(env, { error: msgCheck.error, message: msgCheck.message }, 400);
+    }
+    const outboundPayload: Record<string, unknown> = {
+      model: body.model,
+      messages: msgCheck.value,
+      stream: false,
+    };
+    if (body.temperature !== undefined) {
+      if (typeof body.temperature !== 'number' || !Number.isFinite(body.temperature) || body.temperature < 0 || body.temperature > 2) {
+        return jsonResponse(env, { error: 'input', message: 'temperature must be a number between 0 and 2' }, 400);
+      }
+      outboundPayload.temperature = body.temperature;
+    }
+    if (body.top_p !== undefined) {
+      if (typeof body.top_p !== 'number' || !Number.isFinite(body.top_p) || body.top_p <= 0 || body.top_p > 1) {
+        return jsonResponse(env, { error: 'input', message: 'top_p must be a number in (0, 1]' }, 400);
+      }
+      outboundPayload.top_p = body.top_p;
+    }
+    const HARD_CAP_FREE_MAX_TOKENS = 4096;
+    if (body.max_tokens !== undefined) {
+      if (typeof body.max_tokens !== 'number' || !Number.isInteger(body.max_tokens) || body.max_tokens < 1) {
+        return jsonResponse(env, { error: 'input', message: 'max_tokens must be a positive integer' }, 400);
+      }
+      outboundPayload.max_tokens = Math.min(body.max_tokens, HARD_CAP_FREE_MAX_TOKENS);
+    }
     const res = await fetch(`${base}/chat/completions`, {
       method: 'POST',
       headers: buildHeaders(env, req),
-      body: JSON.stringify(body),
+      body: JSON.stringify(outboundPayload),
     });
     return jsonResponse(env, await res.json().catch(() => null), res.status);
   }

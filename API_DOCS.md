@@ -604,7 +604,7 @@ All models: `images` max `2` (cannot combine with `reference_*`), prompt max `50
 | `USE_FAIL_ORDER_RPC` | `plain_text` | Optional | `"true"` to invoke `fail_order` on VerifyTaka errors |
 | `ENABLE_MULTI_MODEL_RPC` | `plain_text` | For 34 models | `"true"` after applying `supabase/migrations/20261224_multi_model_billing.sql` to persist/reload `model`, `provider`, `params_json`, `cost`, and `last_frame_key` |
 | `ALLOW_ALL_MODELS` | `plain_text` | For 34 models | `"true"` (together with `ENABLE_MULTI_MODEL_RPC="true"`) to unlock all 34 live models instead of `kling-v4.5-preview` only |
-| `CREDITS_PER_USD` | `plain_text` | With multi-model RPC | Number between `50` and `10000` used to compute `cost = ceil(estimated_usd * CREDITS_PER_USD)` |
+| `CREDITS_PER_USD` | `plain_text` | With multi-model RPC | Number between `120000` and `500000` used to compute `cost = ceil(estimated_usd * CREDITS_PER_USD)` |
 | `MAX_VIDEO_MB` | `plain_text` | Optional | Overrides known-`Content-Length` generated video cap (`10`–`500` MB; default `100` MB) |
 | `BEATAPI_WEBHOOK_SECRET` | `secret_text` | For webhooks | HMAC-SHA256 secret used to verify `POST /webhook/beatapi` |
 | `BEATAPI_CALLBACK_URL` | `plain_text` | For webhooks | Public HTTPS URL attached as `callback_url` on BeatAPI tasks only (never PiAPI) |
@@ -659,8 +659,88 @@ The complete baseline PostgreSQL/Supabase schema and payment-safe RPC definition
 
 ## 10. Current Code Caveats to Know Before Scaling
 
-1. **Multi-model persistence requires `ENABLE_MULTI_MODEL_RPC="true"`:** Reconcile your live database against `supabase/schema.sql`, apply `supabase/migrations/20261224_multi_model_billing.sql` per `supabase/CUTOVER.md`, then set `ENABLE_MULTI_MODEL_RPC="true"`, `CREDITS_PER_USD`, and `ALLOW_ALL_MODELS="true"`.
+1. **Multi-model persistence requires `ENABLE_MULTI_MODEL_RPC="true"`:** Keep it off until your live Supabase DB schema supports multi-model RPCs and `CREDITS_PER_USD` is set within `120000..500000`. Do **not** run `supabase/schema.sql` or `supabase/migrations/20261224_multi_model_billing.sql` against the live DB that already has `flag_double_payment_and_harden_grants`.
 2. **Default `API_BASE_URL` is `https://video.boooqd.com`:** Set `API_BASE_URL` on Worker `e` if your Worker serves from a different domain, otherwise signed input frame URLs will point to the wrong host.
 3. **Separate secrets & webhook age check:** Set a dedicated `INPUT_SIGNING_SECRET` and `REQUIRE_WEBHOOK_TIMESTAMP="true"` in production.
 4. **No browser `<video>` auth header:** Because native `<video src="...">` cannot attach `Authorization: Bearer`, fetch `GET /videos/:id` in JS and bind a Blob URL (or serve via a short-lived signed URL route if you need progressive streaming).
 5. **`server.ts` is blocked in production:** It uses an in-memory R2 stub and does not run `poll()`, and refuses to boot when `NODE_ENV=production` (unless `ALLOW_IN_MEMORY_STORAGE=true` is explicitly set for non-persistent testing). Always deploy `worker/index.ts` to Cloudflare Workers for persistent R2 storage and automated cron polling.
+
+---
+
+## 11. Reusable Developer API Platform (`/v1/*`), OpenAPI 3.1 & TypeScript SDK
+
+Every core capability is also exposed under `/v1/*` with `X-Request-Id` correlation, `X-API-Version: 2026-12-25`, bounded pagination, strict query allowlists, and `Idempotency-Key` header support. All legacy unversioned paths remain 100% compatible.
+
+### New `/v1/*` Endpoints
+| Method & Path | Auth | Purpose |
+|---|---|---|
+| `GET /v1/health` *(alias: `/health`)* | Public | Liveness, model count (`34`), families, and non-secret feature flags |
+| `GET /v1/openapi.json` *(alias: `/openapi.json`)* | Public | Dynamic **OpenAPI 3.1** JSON specification generated directly from the model registry |
+| `GET /v1/docs` *(alias: `/v1`)* | Public | Structured JSON route directory & auth quickstart |
+| `GET /v1/models/:id` | Public | Single-model metadata, modes, capabilities, providers, optional `?live=true` |
+| `GET /v1/showcase` | Public | Paginated public showcase videos (`limit`, `offset`) |
+| `POST /v1/jobs/estimate` | Public *(JWT optional for draft lookup)* | Dry-run validation & cost quote (`estimated_usd`, `cost_credits`, `estimated_bdt`) — **zero debit, zero DB write** |
+| `GET /v1/me` | Supabase JWT | Current user bootstrap (`user_id` + wallet summary) |
+| `GET /v1/wallet` | Supabase JWT | Current user credit balance (`1 BDT = 1,000 credits`) |
+| `GET /v1/ledger` | Supabase JWT | Paginated wallet ledger (`limit`, `offset`, `reason`: `topup\|job\|refund\|admin\|usage_refund`) |
+| `GET /v1/orders` | Supabase JWT | Paginated top-up orders (`limit`, `offset`, `status`: `pending\|paid\|failed`) |
+| `GET /v1/jobs` | Supabase JWT | Paginated user jobs (`limit`, `offset`, `status`, `model`) including reconciliation fields |
+| `POST /v1/jobs` | Supabase JWT | Accepts `Idempotency-Key` HTTP header **or** `body.key` |
+
+All other routes (`/models`, `/catalog`, `/topup`, `/uploads`, `/jobs/:id`, `/jobs/:id/cancel`, `/videos/:id`, `/admin/beatapi/*`, `/ai/*`) also work under `/v1/*`.
+
+### Zero-Dependency TypeScript SDK (`sdk/client.ts`)
+```ts
+import { createVideoApiClient, VideoApiError } from './sdk/client.ts';
+
+const api = createVideoApiClient({
+  baseUrl: 'https://e.pasamaraooo49.workers.dev',
+  getToken: () => supabaseSession?.access_token,
+});
+
+// Dry-run validate & quote before debiting
+const quote = await api.estimateJob({
+  model: 'kling-v4',
+  prompt: 'Aerial sunrise over tea gardens',
+  duration: 5,
+  resolution: '720p',
+});
+
+// Create with automatic Idempotency-Key header & poll until ready
+const created = await api.createJob({
+  model: 'kling-v4',
+  prompt: 'Aerial sunrise over tea gardens',
+  duration: 5,
+  resolution: '720p',
+});
+const done = await api.waitForJob(created.id, { intervalMs: 5000 });
+```
+
+---
+
+## 12. Unified Dynamic Engine (Image, Audio, Text) & Developer API Keys
+
+This additive layer expands the platform from 34 video models to all **140+ live models** using BeatAPI's live JSON Schemas (`input_schema`) and live USD pricing — with zero manual adapter duplication — plus scoped, revocable developer API keys (`vk_live_...`).
+
+### Feature Flags (Fail-Closed by Default)
+1. Run `supabase/migrations/20261226_dynamic_platform.sql` on your Supabase database (strictly additive; preserves all existing tables, data, and RPCs).
+2. Set in environment variables:
+   - `ENABLE_DYNAMIC_GENERATIONS="true"` — enables billed `image`, `audio`, and paid `text` on `/v1/generations` (and `/v1/assets/:id`).
+   - `ENABLE_API_KEYS="true"` — enables `/v1/keys` and `X-API-Key: vk_live_...` / `Authorization: Bearer vk_live_...` authentication.
+   - `MIN_TOPUP_BDT="200"` *(optional; defaults to `50`)* — raises minimum new checkout amount while keeping in-flight pending orders valid on webhook settlement.
+
+### New Endpoints
+| Method & Path | Auth | Purpose |
+|---|---|---|
+| `GET /v1/catalog/all` | Public | Unified catalog across Video (`34`), Image (`35`), Audio (`8`), Text (`63`), and Workflows (`3`). Supports `?category=` & `?include_schema=true`. |
+| `GET /v1/catalog/:category/:id` | Public | Live JSON Schema & BDT/credit pricing specs for any model in `video\|image\|audio\|text`. |
+| `POST /v1/generations/estimate` | Public *(JWT optional)* | Unified dry-run validator & cost quote across all 4 categories (zero debit). |
+| `POST /v1/generations` | JWT or API key (`generate`) | Billed `image`, `audio`, or `text` generation with atomic reserve, exact usage refund, and `Idempotency-Key` support. `*-free` text models run at `0` credits. |
+| `GET /v1/generations` | JWT or API key (`read`) | Paginated user generations (`?category=&status=`). |
+| `GET /v1/generations/:id` | JWT or API key (`read`) | Status & output (refreshes running async BeatAPI tasks with an 8s cooldown). |
+| `POST /v1/generations/:id/cancel` | JWT or API key (`generate`) | Cancel a queued async image/audio generation & refund 100%. |
+| `GET /v1/assets/:id` | JWT or API key (`read`) | Owner-only image/audio output stream (R2 primary, allowlisted CDN fallback). |
+| `POST /v1/keys` | **JWT session only** | Create a scoped `vk_live_...` key (`generate`, `read`, `billing`; raw key shown once). |
+| `GET /v1/keys` | **JWT session only** | List API key metadata (hashes & raw secrets are never returned). |
+| `DELETE /v1/keys/:id` | **JWT session only** | Revoke an API key immediately. |
+

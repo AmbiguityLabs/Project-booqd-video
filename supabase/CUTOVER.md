@@ -1,5 +1,7 @@
 # Multi-Model Billing Cutover Runbook
 
+> **WARNING:** Do **NOT** run `supabase/migrations/20261224_multi_model_billing.sql` or `supabase/schema.sql` on the existing live Supabase database (which already uses its own schema and applied migration `flag_double_payment_and_harden_grants`). Keep `ENABLE_MULTI_MODEL_RPC` off until `CREDITS_PER_USD` is set within `120000..500000`.
+
 Because dropping the legacy 10-arg `create_job` overload and adding the 15-arg `create_job` signature is a **breaking RPC change**, **job creation must be paused** between applying the SQL migration and enabling `ENABLE_MULTI_MODEL_RPC="true"` on the Worker.
 
 ## Why pausing is required

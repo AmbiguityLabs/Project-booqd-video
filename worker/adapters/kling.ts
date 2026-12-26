@@ -256,6 +256,9 @@ const klingV45Preview: ModelAdapter = {
 
 // ---------------------------------------------------------------------------
 // 2) Kling V4 (BeatAPI: 720p/1080p, 3-30s, up to 10 keyframes, refs, elements)
+//    Official BeatAPI docs reject generate_audio, sound, negative_prompt, and
+//    seed with HTTP 400 on kling-v4; only keep_original_sound (with
+//    reference_videos) is supported.
 // ---------------------------------------------------------------------------
 const klingV4: ModelAdapter = {
   id: 'kling-v4',
@@ -273,6 +276,20 @@ const klingV4: ModelAdapter = {
   },
 
   validate(input) {
+    const extra = input as unknown as Record<string, unknown>;
+    if (
+      input.generate_audio !== undefined ||
+      input.sound !== undefined ||
+      extra.negative_prompt !== undefined ||
+      input.seed !== undefined
+    ) {
+      return {
+        ok: false,
+        error: 'input',
+        message: 'kling-v4 does not support generate_audio, sound, negative_prompt, or seed (use keep_original_sound with reference_videos)',
+      };
+    }
+
     const prompt = readPrompt(input);
     if (!prompt) return { ok: false, error: 'input', message: 'prompt must be 1-5000 characters' };
 
@@ -731,7 +748,12 @@ const klingV3: ModelAdapter = {
           name: obj.name.trim(),
           element_input_urls: urlsCheck.urls,
         };
-        if (typeof obj.description === 'string') outEl.description = obj.description;
+        if (obj.description !== undefined) {
+          if (typeof obj.description !== 'string' || obj.description.length > 200) {
+            return { ok: false, error: 'input', message: 'element description must be a string up to 200 characters' };
+          }
+          outEl.description = obj.description;
+        }
         if (obj.element_input_audio_urls !== undefined) {
           const aud = validateUrlArray(obj.element_input_audio_urls, 'element_input_audio_urls', 1, 1, 'audio');
           if (!aud.ok) return { ok: false, error: 'input', message: aud.message };

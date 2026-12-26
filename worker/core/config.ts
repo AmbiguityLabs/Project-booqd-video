@@ -1,6 +1,10 @@
 import type { Env } from '../types.ts';
 
+export const MIN_TOPUP_BDT_DEFAULT = 50;
 export const MAX_TOPUP_BDT = 50_000;
+export const API_KEY_PREFIX = 'vk_live_';
+export const API_KEY_RE = /^vk_live_[A-Za-z0-9]{32,64}$/;
+export const MAX_ACTIVE_API_KEYS_PER_USER = 10;
 export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;          // 100 MB when Content-Length is known (zero-copy stream)
 export const MAX_BUFFERED_VIDEO_BYTES = 32 * 1024 * 1024;  // 32 MB when Content-Length is absent (safe for 128 MB isolate RAM)
 export const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -8,16 +12,43 @@ export const MAX_INPUT_VIDEO_BYTES = 25 * 1024 * 1024;
 export const MAX_INPUT_AUDIO_BYTES = 15 * 1024 * 1024;
 export const MAX_UPLOADS_PER_MINUTE = 20;
 export const MAX_UPLOADS_PER_HOUR = 100;
-export const MIN_CREDITS_PER_USD = 50;
-export const MAX_CREDITS_PER_USD = 10_000;
+export const MAX_UPLOAD_BYTES_PER_HOUR = 250 * 1024 * 1024; // 250 MB/hr per account
+export const MIN_CREDITS_PER_USD = 120_000;
+export const MAX_CREDITS_PER_USD = 500_000;
 export const INPUT_URL_TTL_SEC = 24 * 3600;
 export const MAX_WEBHOOK_AGE_SEC = 300;
 export const MAX_POLL_SUBREQUESTS = 38;
 
 export const LEGACY_SAFE_MODELS = new Set(['kling-v4.5-preview']);
 
+export function getMinTopupBdt(env: Env): number {
+  const raw = env.MIN_TOPUP_BDT?.trim() || '';
+  if (!raw || !/^\d+$/.test(raw)) return MIN_TOPUP_BDT_DEFAULT;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < MIN_TOPUP_BDT_DEFAULT || n > MAX_TOPUP_BDT) {
+    return MIN_TOPUP_BDT_DEFAULT;
+  }
+  return n;
+}
+
 export function isMultiModelRpcEnabled(env: Env): boolean {
   return env.ENABLE_MULTI_MODEL_RPC === 'true';
+}
+
+export function isUsageReconciliationEnabled(env: Env): boolean {
+  return env.ENABLE_USAGE_RECONCILIATION === 'true';
+}
+
+export function isDynamicGenerationsEnabled(env: Env): boolean {
+  return env.ENABLE_DYNAMIC_GENERATIONS === 'true';
+}
+
+export function isNewGenerationsPaused(env: Env): boolean {
+  return env.PAUSE_NEW_GENERATIONS === 'true';
+}
+
+export function isApiKeysEnabled(env: Env): boolean {
+  return env.ENABLE_API_KEYS === 'true';
 }
 
 export function isModelEnabled(env: Env, modelId: string): boolean {
@@ -38,7 +69,7 @@ export function computeCreditCost(estimatedUsd: number, env: Env): number | null
   const rate = Number(rawRate);
   if (!rawRate || !Number.isFinite(rate) || rate < MIN_CREDITS_PER_USD || rate > MAX_CREDITS_PER_USD) return null;
   if (!Number.isFinite(estimatedUsd) || estimatedUsd <= 0) return null;
-  const cost = Math.ceil(estimatedUsd * rate);
+  const cost = Math.ceil(Number((estimatedUsd * rate).toPrecision(12)));
   return Number.isSafeInteger(cost) && cost > 0 ? cost : null;
 }
 
@@ -121,3 +152,12 @@ export function isBeatApiExtrasEnabled(env: Env): boolean {
 export function getInputSigningSecret(env: Env): string {
   return env.INPUT_SIGNING_SECRET || env.VT_WEBHOOK_SECRET || '';
 }
+
+export function getDraftFinalUsdPerSec(model: string, resolution: string): number {
+  if (model === 'kling-v4.5-preview') return 0.1576;
+  if (model === 'seedance-2.5') {
+    return resolution === '4K' ? 6.612759 / 8 : 3.869168 / 8;
+  }
+  return 0;
+}
+

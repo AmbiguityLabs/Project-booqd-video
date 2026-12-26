@@ -6,6 +6,7 @@ import {
   MAX_INPUT_AUDIO_BYTES,
   MAX_INPUT_IMAGE_BYTES,
   MAX_INPUT_VIDEO_BYTES,
+  MAX_UPLOAD_BYTES_PER_HOUR,
   MAX_UPLOADS_PER_HOUR,
   MAX_UPLOADS_PER_MINUTE,
   STRICT_UUID_RE,
@@ -13,7 +14,7 @@ import {
   getInputSigningSecret,
   getMaxVideoBytes,
 } from './config.ts';
-import { authenticatedUserId } from './db.ts';
+import { requireAuth, rpc } from './db.ts';
 import { jsonResponse, parseSingleByteRange, validHmacHex } from './http.ts';
 
 declare const FixedLengthStream:
@@ -182,8 +183,9 @@ export function checkUploadRateLimit(uid: string, nowMs = Date.now()): boolean {
 }
 
 export async function handleUploadInputFrame(req: Request, env: Env): Promise<Response> {
-  const uid = await authenticatedUserId(req, env);
-  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+  const auth = await requireAuth(req, env, 'generate');
+  if (!auth.ok) return jsonResponse(env, { error: auth.code, message: auth.message }, auth.status);
+  const uid = auth.principal.userId;
 
   if (!checkUploadRateLimit(uid)) {
     return jsonResponse(
@@ -232,6 +234,24 @@ export async function handleUploadInputFrame(req: Request, env: Env): Promise<Re
       env,
       { error: fmt.kind === 'image' ? 'image_too_large' : 'media_too_large' },
       413,
+    );
+  }
+
+  const allowedByQuota = await rpc<boolean>(env, 'hit_upload', {
+    p_user: uid,
+    p_bytes: bytes.byteLength,
+    p_max_per_min: MAX_UPLOADS_PER_MINUTE,
+    p_max_per_hr: MAX_UPLOADS_PER_HOUR,
+    p_max_bytes_hr: MAX_UPLOAD_BYTES_PER_HOUR,
+  });
+  if (!allowedByQuota) {
+    return jsonResponse(
+      env,
+      {
+        error: 'rate_limited',
+        message: `Upload quota exceeded (max ${MAX_UPLOADS_PER_MINUTE}/min, ${MAX_UPLOADS_PER_HOUR}/hr, ${Math.round(MAX_UPLOAD_BYTES_PER_HOUR / (1024 * 1024))} MB/hr).`,
+      },
+      429,
     );
   }
 

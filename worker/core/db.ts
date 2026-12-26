@@ -64,13 +64,99 @@ export const patchJobs = <T = unknown>(
     budget,
   );
 
-export async function authenticatedUserId(req: Request, env: Env): Promise<string | null> {
-  const auth = req.headers.get('Authorization')?.trim() || '';
-  if (!BEARER_RE.test(auth)) return null;
-  const res = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
-    headers: { apikey: env.SERVICE_KEY, Authorization: auth },
-  });
-  if (!res.ok) return null;
-  const data = (await res.json().catch(() => null)) as { id?: unknown } | null;
-  return typeof data?.id === 'string' && STRICT_UUID_RE.test(data.id) ? data.id : null;
+export type AuthScope = 'generate' | 'read' | 'billing';
+
+export interface AuthPrincipal {
+  userId: string;
+  method: 'jwt' | 'api_key';
+  scopes: AuthScope[];
+  keyId?: string;
 }
+
+export type AuthCheckResult =
+  | { ok: true; principal: AuthPrincipal }
+  | { ok: false; status: 401; code: 'login'; message: string }
+  | { ok: false; status: 403; code: 'insufficient_scope'; message: string };
+
+const WAIT_UNTIL_MAP = new WeakMap<Request, (p: Promise<unknown>) => void>();
+
+export function registerWaitUntil(req: Request, waitUntil?: (p: Promise<unknown>) => void): void {
+  if (typeof waitUntil === 'function') {
+    WAIT_UNTIL_MAP.set(req, waitUntil);
+  }
+}
+
+export async function requireAuth(
+  req: Request,
+  env: Env,
+  requiredScope?: AuthScope,
+): Promise<AuthCheckResult> {
+  const headerKey = req.headers.get('X-API-Key')?.trim() || '';
+  const authHeader = req.headers.get('Authorization')?.trim() || '';
+  const hasApiKey = Boolean(headerKey) || authHeader.startsWith('Bearer vk_live_');
+
+  if (hasApiKey) {
+    if (env.ENABLE_API_KEYS !== 'true') {
+      return { ok: false, status: 401, code: 'login', message: 'Authentication required. Please sign in and try again.' };
+    }
+    const { resolveApiKeyAuth } = await import('./api-keys.ts');
+    const resolved = await resolveApiKeyAuth(req, env, WAIT_UNTIL_MAP.get(req));
+    if (!resolved) {
+      return { ok: false, status: 401, code: 'login', message: 'Invalid or expired API key.' };
+    }
+    if (requiredScope && !resolved.scopes.includes(requiredScope)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'insufficient_scope',
+        message: `This API key is missing the required "${requiredScope}" scope.`,
+      };
+    }
+    return {
+      ok: true,
+      principal: {
+        userId: resolved.userId,
+        method: 'api_key',
+        scopes: resolved.scopes,
+        keyId: resolved.keyId,
+      },
+    };
+  }
+
+  if (!BEARER_RE.test(authHeader)) {
+    return { ok: false, status: 401, code: 'login', message: 'Authentication required. Please sign in and try again.' };
+  }
+  const res = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: env.SERVICE_KEY, Authorization: authHeader },
+  });
+  if (!res.ok) {
+    return { ok: false, status: 401, code: 'login', message: 'Authentication required. Please sign in and try again.' };
+  }
+  const data = (await res.json().catch(() => null)) as { id?: unknown } | null;
+  if (typeof data?.id !== 'string' || !STRICT_UUID_RE.test(data.id)) {
+    return { ok: false, status: 401, code: 'login', message: 'Authentication required. Please sign in and try again.' };
+  }
+  return {
+    ok: true,
+    principal: { userId: data.id, method: 'jwt', scopes: ['generate', 'read', 'billing'] },
+  };
+}
+
+export async function resolveAuth(
+  req: Request,
+  env: Env,
+  requiredScope?: AuthScope,
+): Promise<AuthPrincipal | null> {
+  const result = await requireAuth(req, env, requiredScope);
+  return result.ok ? result.principal : null;
+}
+
+export async function authenticatedUserId(
+  req: Request,
+  env: Env,
+  requiredScope?: AuthScope,
+): Promise<string | null> {
+  const principal = await resolveAuth(req, env, requiredScope);
+  return principal ? principal.userId : null;
+}
+

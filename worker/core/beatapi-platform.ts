@@ -6,10 +6,12 @@ import {
   MAX_WEBHOOK_AGE_SEC,
   STRICT_UUID_RE,
   TERMINAL_FAIL_STATUSES,
+  computeCreditCost,
   getBeatApiBaseUrl,
   isMultiModelRpcEnabled,
+  isUsageReconciliationEnabled,
 } from './config.ts';
-import { authenticatedUserId, db, patchJobs, rpc } from './db.ts';
+import { db, patchJobs, requireAuth, rpc } from './db.ts';
 import { isAllowedVideoUrl, isPublicHttpsUrl, jsonResponse, validHmacHex } from './http.ts';
 import { detectMediaFormat, saveLastFrameToR2, streamVideoToR2 } from './media.ts';
 
@@ -39,6 +41,61 @@ export function extractBeatApiUsage(raw: unknown): BeatApiUsage {
     credits_refunded: readNum(u.credits_refunded),
     billable_duration_seconds: readNum(u.billable_duration_seconds),
   };
+}
+
+export interface UsageReconciliation {
+  actualUsd: number | null;
+  actualCredits: number | null;
+  refundCredits: number;
+  undercharged: boolean;
+  billableSeconds: number | null;
+}
+
+/**
+ * Reconciles BeatAPI's authoritative task `usage` against the credits reserved at job creation.
+ * - Prefers `credits_settled` (> 0), falling back to `credits_charged` (> 0).
+ * - Never trusts negative/non-finite numbers or computes credits when CREDITS_PER_USD is invalid.
+ * - Flags `undercharged` when BeatAPI charged more than reserved (never debits user silently).
+ * - Computes `refundCredits` strictly capped below `job.cost` so a completed job always costs >= 1 credit.
+ */
+export function computeUsageReconciliation(
+  job: Pick<JobRow, 'cost'>,
+  usage: BeatApiUsage,
+  env: Env,
+  opts: { requireMultiModelFlag?: boolean } = {},
+): UsageReconciliation {
+  const settled = usage.credits_settled !== null && usage.credits_settled > 0 ? usage.credits_settled : null;
+  const charged = usage.credits_charged !== null && usage.credits_charged > 0 ? usage.credits_charged : null;
+  const actualUsd = settled ?? charged;
+  const billableSeconds =
+    usage.billable_duration_seconds !== null && usage.billable_duration_seconds > 0
+      ? usage.billable_duration_seconds
+      : null;
+
+  if (actualUsd === null) {
+    return { actualUsd: null, actualCredits: null, refundCredits: 0, undercharged: false, billableSeconds };
+  }
+
+  const requireFlag = opts.requireMultiModelFlag !== false;
+  const actualCredits = computeCreditCost(actualUsd, env);
+  if (
+    (requireFlag && !isMultiModelRpcEnabled(env)) ||
+    actualCredits === null ||
+    typeof job.cost !== 'number' ||
+    !Number.isInteger(job.cost) ||
+    job.cost <= 0
+  ) {
+    return { actualUsd, actualCredits, refundCredits: 0, undercharged: false, billableSeconds };
+  }
+
+  if (job.cost > actualCredits) {
+    const refundCredits = Math.min(job.cost - actualCredits, Math.max(0, job.cost - 1));
+    return { actualUsd, actualCredits, refundCredits, undercharged: false, billableSeconds };
+  }
+  if (actualCredits > job.cost) {
+    return { actualUsd, actualCredits, refundCredits: 0, undercharged: true, billableSeconds };
+  }
+  return { actualUsd, actualCredits, refundCredits: 0, undercharged: false, billableSeconds };
 }
 
 export function resolveBeatApiCallbackUrl(env: Env): string | null {
@@ -84,12 +141,19 @@ export async function completeBeatApiTask(
     usage?: unknown;
   },
   budget: SubrequestBudget | null,
-): Promise<{ action: 'done' | 'failed' | 'pending' | 'review'; usage: BeatApiUsage; reason?: string }> {
+): Promise<{
+  action: 'done' | 'failed' | 'pending' | 'review';
+  usage: BeatApiUsage;
+  actual_usd?: number | null;
+  refunded_credits?: number;
+  undercharged?: boolean;
+  reason?: string;
+}> {
   const usage = extractBeatApiUsage(taskData?.usage);
   const status = String(taskData?.status || '').toLowerCase();
 
   if (TERMINAL_FAIL_STATUSES.has(status)) {
-    console.log('beatapi task failed', j.id, status, JSON.stringify(usage));
+    console.log('Generation task failed', j.id, status, JSON.stringify(usage));
     await rpc(env, 'fail_job', { p_job: j.id }, budget);
     return { action: 'failed', usage };
   }
@@ -151,9 +215,45 @@ export async function completeBeatApiTask(
     }
   }
 
-  console.log('beatapi task succeeded', j.id, JSON.stringify(usage));
+  console.log('Generation task completed', j.id, JSON.stringify(usage));
   await rpc(env, 'finish_job', { p_job: j.id, p_video_key: key }, budget);
-  return { action: 'done', usage };
+
+  const recon = computeUsageReconciliation(j, usage, env);
+  let refundedCredits = 0;
+
+  if (isUsageReconciliationEnabled(env) && recon.actualUsd !== null && (!budget || budget.hasBudget(1))) {
+    try {
+      const applied = await rpc<number>(
+        env,
+        'reconcile_job_usage',
+        {
+          p_job: j.id,
+          p_actual_usd: recon.actualUsd,
+          p_billable_seconds: recon.billableSeconds,
+          p_refund_credits: recon.refundCredits,
+          p_undercharged: recon.undercharged,
+        },
+        budget,
+      );
+      if (typeof applied === 'number' && Number.isInteger(applied) && applied > 0) {
+        refundedCredits = applied;
+      }
+    } catch (err) {
+      // Optional reconciliation must never block a completed video delivery.
+      console.log('Usage reconciliation skipped', j.id, err instanceof Error ? err.message : String(err));
+    }
+  } else if (recon.undercharged && (!budget || budget.hasBudget(1))) {
+    console.log('Usage exceeded initial estimate; flagged for review', j.id, JSON.stringify(recon));
+    await patchJobs(env, `id=eq.${j.id}&review_reason=is.null`, { review_reason: 'undercharged_usage' }, budget).catch(() => {});
+  }
+
+  return {
+    action: 'done',
+    usage,
+    actual_usd: recon.actualUsd,
+    refunded_credits: refundedCredits,
+    ...(recon.undercharged ? { undercharged: true } : {}),
+  };
 }
 
 function recordWebhookEvent(eventId: string, nowMs = Date.now()): boolean {
@@ -235,12 +335,29 @@ export async function handleBeatApiWebhook(req: Request, env: Env): Promise<Resp
     return jsonResponse(env, { ok: true, ignored: true });
   }
 
-  const multiCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json' : '';
+  const multiCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json,cost,estimated_usd' : '';
   const [job] = await db<JobRow[]>(
     env,
     `jobs?provider_task_id=eq.${encodeURIComponent(taskId)}&select=id,user_id,status,seconds,resolution,provider_task_id${multiCols}`,
   );
-  if (!job) return jsonResponse(env, { ok: true, ignored: true, reason: 'job_not_found' });
+  if (!job) {
+    const { tryHandleGenerationWebhook } = await import('./dynamic-engine.ts');
+    const genResult = await tryHandleGenerationWebhook(env, taskId, {
+      status: taskData.status || (eventType === 'task.failed' ? 'failed' : 'succeeded'),
+      output: taskData.output as Record<string, unknown> | undefined,
+      usage: taskData.usage,
+    });
+    if (genResult.matched) {
+      if (eventId && genResult.action !== 'pending') recordWebhookEvent(eventId);
+      return jsonResponse(env, {
+        ok: true,
+        target: 'generation',
+        action: genResult.action,
+        ...(genResult.refunded_credits !== undefined ? { refunded_credits: genResult.refunded_credits } : {}),
+      });
+    }
+    return jsonResponse(env, { ok: true, ignored: true, reason: 'job_not_found' });
+  }
   if (job.status === 'done' || job.status === 'failed') {
     if (eventId) recordWebhookEvent(eventId);
     return jsonResponse(env, { ok: true, already_final: true });
@@ -262,7 +379,15 @@ export async function handleBeatApiWebhook(req: Request, env: Env): Promise<Resp
   if (eventId && result.action !== 'pending') {
     recordWebhookEvent(eventId);
   }
-  return jsonResponse(env, { ok: true, action: result.action, usage: result.usage, ...(result.reason ? { reason: result.reason } : {}) });
+  return jsonResponse(env, {
+    ok: true,
+    action: result.action,
+    usage: result.usage,
+    ...(result.actual_usd !== undefined ? { actual_usd: result.actual_usd } : {}),
+    ...(result.refunded_credits !== undefined ? { refunded_credits: result.refunded_credits } : {}),
+    ...(result.undercharged ? { undercharged: true } : {}),
+    ...(result.reason ? { reason: result.reason } : {}),
+  });
 }
 
 /**
@@ -271,8 +396,9 @@ export async function handleBeatApiWebhook(req: Request, env: Env): Promise<Resp
  */
 export async function handleCancelJob(req: Request, env: Env, id: string): Promise<Response> {
   if (!STRICT_UUID_RE.test(id)) return jsonResponse(env, { error: 'invalid_id' }, 400);
-  const uid = await authenticatedUserId(req, env);
-  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+  const auth = await requireAuth(req, env, 'generate');
+  if (!auth.ok) return jsonResponse(env, { error: auth.code, message: auth.message }, auth.status);
+  const uid = auth.principal.userId;
 
   const multiCols = isMultiModelRpcEnabled(env) ? ',provider,model' : '';
   const [job] = await db<JobRow[]>(
@@ -281,16 +407,16 @@ export async function handleCancelJob(req: Request, env: Env, id: string): Promi
   );
   if (!job) return jsonResponse(env, { error: 'not_found' }, 404);
   if (job.status === 'done' || job.status === 'failed') {
-    return jsonResponse(env, { error: 'task_not_queued', message: `Job is already ${job.status}.` }, 409);
+    return jsonResponse(env, { error: 'task_not_queued', message: `This job has already ${job.status === 'done' ? 'completed' : 'failed'} and cannot be cancelled.` }, 409);
   }
   if (job.provider === 'piapi') {
-    return jsonResponse(env, { error: 'cancel_unsupported', message: 'PiAPI tasks cannot be cancelled via BeatAPI.' }, 400);
+    return jsonResponse(env, { error: 'cancel_unsupported', message: 'Cancellation is not supported for this generation job.' }, 400);
   }
   if (!job.provider_task_id) {
-    return jsonResponse(env, { error: 'task_not_queued', message: 'Task has not been dispatched to BeatAPI yet.' }, 409);
+    return jsonResponse(env, { error: 'task_not_queued', message: 'This job is not queued for cancellation yet. Please try again shortly.' }, 409);
   }
   if (!env.BEATAPI_KEY) {
-    return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
+    return jsonResponse(env, { error: 'provider_config', message: 'This generation service is temporarily unavailable. Please try again shortly.' }, 500);
   }
 
   const res = await fetch(`${getBeatApiBaseUrl(env)}/tasks/${encodeURIComponent(job.provider_task_id)}/cancel`, {
@@ -327,7 +453,7 @@ export async function handleCancelJob(req: Request, env: Env, id: string): Promi
  */
 export async function uploadToBeatApiFiles(req: Request, env: Env): Promise<Response> {
   if (!env.BEATAPI_KEY) {
-    return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
+    return jsonResponse(env, { error: 'provider_config', message: 'This service is temporarily unavailable. Please try again shortly.' }, 500);
   }
 
   const declaredLen = Number(req.headers.get('Content-Length'));
@@ -379,17 +505,18 @@ export async function uploadToBeatApiFiles(req: Request, env: Env): Promise<Resp
   return jsonResponse(env, data ?? { error: 'upstream_invalid' }, res.status);
 }
 
-async function fetchCachedJson<T>(key: string, url: string): Promise<T | null> {
+export async function fetchCachedJson<T>(key: string, url: string): Promise<T | null> {
   const cached = catalogCache.get(key);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data as T;
   }
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) return null;
-    const data = (await res.json()) as T;
+    const data = (await res.json()) as unknown;
+    if (!data || typeof data !== 'object') return null;
     catalogCache.set(key, { expiresAt: Date.now() + CATALOG_CACHE_TTL_MS, data });
-    return data;
+    return data as T;
   } catch {
     return null;
   }
@@ -419,10 +546,20 @@ export async function fetchLiveVideoMetadata(env: Env): Promise<Map<string, Live
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
   const pricingByName = new Map(videoPricing.map((g) => [norm(g.model), g.specs || []]));
 
-  for (const m of modelsPayload?.data?.data || []) {
+  const liveModels = modelsPayload?.data?.data || [];
+  const allIds = liveModels.map((m) => m.id);
+  for (const m of liveModels) {
+    // Prevent prefix collisions (e.g. kling-v4 must not match kling-v4-flash specs, happywan vs happywan-beta).
+    const longerIds = allIds.filter((other) => other !== m.id && other.startsWith(`${m.id}-`));
     const exactMatch =
-      videoPricing.find((g) => g.specs?.some((s) => s.id.startsWith(`${m.id}-`)))?.specs ||
       pricingByName.get(norm(m.id)) ||
+      videoPricing.find((g) =>
+        g.specs?.some(
+          (s) =>
+            s.id === m.id ||
+            (s.id.startsWith(`${m.id}-`) && !longerIds.some((l) => s.id === l || s.id.startsWith(`${l}-`))),
+        ),
+      )?.specs ||
       [];
     map.set(m.id, {
       availability: m.availability ?? null,
@@ -486,7 +623,7 @@ export async function handlePublicCatalog(req: Request, env: Env): Promise<Respo
 export async function handleBeatApiAdmin(req: Request, env: Env, subPath: string): Promise<Response> {
   const auth = await verifyAdminKey(req, env);
   if (!auth.ok) return jsonResponse(env, { error: auth.error }, auth.status);
-  if (!env.BEATAPI_KEY) return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
+  if (!env.BEATAPI_KEY) return jsonResponse(env, { error: 'provider_config', message: 'This service is temporarily unavailable. Please try again shortly.' }, 500);
 
   const base = getBeatApiBaseUrl(env);
   const headers = { Authorization: `Bearer ${env.BEATAPI_KEY}`, 'Content-Type': 'application/json' };

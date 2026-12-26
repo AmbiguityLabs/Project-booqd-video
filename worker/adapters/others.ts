@@ -62,6 +62,14 @@ const grokImagine15: ModelAdapter = {
       return { ok: false, error: 'input', message: 'grok-imagine-video-1.5 accepts at most 1 frame image' };
     }
 
+    if (input.reference_videos !== undefined || input.reference_audios !== undefined) {
+      return {
+        ok: false,
+        error: 'input',
+        message: 'grok-imagine-video-1.5 does not support reference_videos or reference_audios',
+      };
+    }
+
     const params: Record<string, unknown> = {};
     const allR2Keys: string[] = [...imgCheck.r2Keys];
 
@@ -103,7 +111,9 @@ const grokImagine15: ModelAdapter = {
         seconds,
         resolution: res,
         aspectRatio,
-        generateAudio: null,
+        // Official BeatAPI docs: Grok Imagine Video 1.5 natively generates synchronized audio on every video.
+        // Do NOT send undocumented `generate_audio` in buildRequest.
+        generateAudio: true,
         inputImageKeys: Array.from(new Set(allR2Keys)),
         params,
         estimatedUsd: roundUsd((GROK_RATES_8S[res] / 8) * seconds),

@@ -5,6 +5,12 @@
 -- worker/index.ts, worker/core/payments.ts, worker/core/beatapi-platform.ts,
 -- and worker/core/beatapi-extras.ts.
 --
+-- WARNING — DO NOT RUN ON THE EXISTING LIVE SUPABASE DATABASE:
+--   The live database already has its own schema and applied fix migration
+--   (`flag_double_payment_and_harden_grants`, including `job_hits`,
+--   `stamp_job_status`, and hardened `settle_order`). Do NOT execute this file
+--   against that database; use it strictly for fresh staging/local PGlite tests.
+--
 -- NOTE FOR EXISTING PRODUCTION DATABASES:
 --   Do NOT run this file blindly over a live database that already has tables.
 --   Instead, compare your live schema (using the read-only queries at the top
@@ -103,6 +109,9 @@ CREATE TABLE IF NOT EXISTS public.jobs (
   provider text CHECK (provider IS NULL OR provider IN ('beatapi', 'piapi')),
   params_json jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(params_json) = 'object'),
   estimated_usd numeric(10, 4) CHECK (estimated_usd IS NULL OR estimated_usd > 0),
+  actual_usd numeric(10, 4) CHECK (actual_usd IS NULL OR actual_usd >= 0),
+  actual_billable_seconds numeric(10, 2) CHECK (actual_billable_seconds IS NULL OR actual_billable_seconds > 0),
+  refunded_credits integer NOT NULL DEFAULT 0 CHECK (refunded_credits >= 0),
   status text NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'sending', 'running', 'done', 'failed')),
   status_at timestamptz NOT NULL DEFAULT now(),
   last_checked_at timestamptz,
@@ -131,12 +140,13 @@ CREATE TABLE IF NOT EXISTS public.ledger (
   job_id uuid REFERENCES public.jobs(id),
   order_id uuid REFERENCES public.orders(id),
   amount integer NOT NULL CHECK (amount <> 0),
-  reason text NOT NULL CHECK (reason IN ('topup', 'job_debit', 'job_refund')),
+  reason text NOT NULL CHECK (reason IN ('topup', 'job_debit', 'job_refund', 'job_usage_refund')),
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT ledger_reason_sign_ref_check CHECK (
     (reason = 'topup' AND amount > 0 AND order_id IS NOT NULL AND job_id IS NULL) OR
     (reason = 'job_debit' AND amount < 0 AND job_id IS NOT NULL AND order_id IS NULL) OR
-    (reason = 'job_refund' AND amount > 0 AND job_id IS NOT NULL AND order_id IS NULL)
+    (reason = 'job_refund' AND amount > 0 AND job_id IS NOT NULL AND order_id IS NULL) OR
+    (reason = 'job_usage_refund' AND amount > 0 AND job_id IS NOT NULL AND order_id IS NULL)
   )
 );
 
@@ -151,6 +161,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS ledger_one_debit_per_job_idx
 CREATE UNIQUE INDEX IF NOT EXISTS ledger_one_refund_per_job_idx
   ON public.ledger (job_id)
   WHERE reason = 'job_refund';
+
+CREATE UNIQUE INDEX IF NOT EXISTS ledger_one_usage_refund_per_job_idx
+  ON public.ledger (job_id)
+  WHERE reason = 'job_usage_refund';
 
 CREATE TABLE IF NOT EXISTS public.rate_limits (
   user_id uuid NOT NULL,
@@ -589,7 +603,9 @@ RETURNS TABLE (
   created_at timestamptz,
   model text,
   provider text,
-  params_json jsonb
+  params_json jsonb,
+  cost integer,
+  estimated_usd numeric(10, 4)
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -629,7 +645,9 @@ BEGIN
     u.created_at,
     u.model,
     u.provider,
-    u.params_json
+    u.params_json,
+    u.cost,
+    u.estimated_usd
   FROM updated u;
 END;
 $$;
@@ -705,6 +723,77 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.reconcile_job_usage(
+  p_job uuid,
+  p_actual_usd numeric,
+  p_billable_seconds numeric DEFAULT NULL,
+  p_refund_credits integer DEFAULT 0,
+  p_undercharged boolean DEFAULT false
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_job public.jobs%ROWTYPE;
+  v_applied integer := 0;
+  v_req_refund integer := GREATEST(0, COALESCE(p_refund_credits, 0));
+BEGIN
+  IF p_actual_usd IS NOT NULL AND p_actual_usd < 0 THEN
+    RAISE EXCEPTION 'invalid_cost';
+  END IF;
+  IF p_billable_seconds IS NOT NULL AND p_billable_seconds <= 0 THEN
+    RAISE EXCEPTION 'input';
+  END IF;
+  IF p_refund_credits IS NOT NULL AND p_refund_credits < 0 THEN
+    RAISE EXCEPTION 'invalid_cost';
+  END IF;
+
+  SELECT *
+    INTO v_job
+  FROM public.jobs
+  WHERE id = p_job
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_job.status <> 'done' THEN
+    RETURN 0;
+  END IF;
+
+  -- Strictly idempotent: at most one usage refund per completed job, capped below job.cost (completed job >= 1 credit).
+  IF v_req_refund > 0
+     AND COALESCE(v_job.cost, 0) > 1
+     AND COALESCE(v_job.refunded_credits, 0) = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM public.ledger
+       WHERE job_id = v_job.id AND reason = 'job_usage_refund'
+     ) THEN
+    v_applied := LEAST(v_req_refund, v_job.cost - 1);
+    IF v_applied > 0 THEN
+      UPDATE public.wallets
+         SET balance = balance + v_applied,
+             updated_at = now()
+       WHERE user_id = v_job.user_id;
+
+      INSERT INTO public.ledger (user_id, job_id, amount, reason)
+      VALUES (v_job.user_id, v_job.id, v_applied, 'job_usage_refund');
+    END IF;
+  END IF;
+
+  UPDATE public.jobs
+     SET actual_usd = COALESCE(actual_usd, p_actual_usd),
+         actual_billable_seconds = COALESCE(actual_billable_seconds, p_billable_seconds),
+         refunded_credits = refunded_credits + v_applied,
+         review_reason = CASE
+           WHEN p_undercharged THEN COALESCE(review_reason, 'undercharged_usage')
+           ELSE review_reason
+         END
+   WHERE id = v_job.id;
+
+  RETURN v_applied;
+END;
+$$;
+
 -- -----------------------------------------------------------------------------
 -- 5. Restrict all RPC execution strictly to service_role
 -- -----------------------------------------------------------------------------
@@ -722,6 +811,7 @@ REVOKE ALL ON FUNCTION public.set_task(uuid, text) FROM PUBLIC, anon, authentica
 REVOKE ALL ON FUNCTION public.claim_running_batch(integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.fail_job(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.finish_job(uuid, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean) FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.hit_job_create(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.hit_topup(uuid) TO service_role;
@@ -736,5 +826,6 @@ GRANT EXECUTE ON FUNCTION public.set_task(uuid, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.claim_running_batch(integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.fail_job(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.finish_job(uuid, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean) TO service_role;
 
 COMMIT;

@@ -146,12 +146,13 @@ test('migration applies cleanly on real Postgres and create_job, claim_running_b
     assert.ok(overloads.rows[0].args.includes('p_provider text'));
     assert.ok(overloads.rows[0].args.includes('p_params_json jsonb'));
 
-    // 2. Permissions: service_role only on all 4 RPCs
+    // 2. Permissions: service_role only on all 5 RPCs
     for (const fn of [
       'public.create_job(uuid, text, text, integer, text, text, text, text, text, boolean, integer, text, text, jsonb, numeric)',
       'public.claim_running_batch(integer)',
       'public.fail_job(uuid)',
       'public.finish_job(uuid, text)',
+      'public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean)',
     ]) {
       const perms = await db.query<{ svc: boolean; anon: boolean; auth: boolean }>(
         `SELECT
@@ -307,15 +308,26 @@ test('migration applies cleanly on real Postgres and create_job, claim_running_b
       `UPDATE public.jobs SET status = 'running', provider_task_id = 'task_run_2' WHERE id = $1`,
       [job2Id],
     );
-    const batch = await db.query<{ id: string; model: string; provider: string; params_json: Record<string, unknown> }>(
-      `SELECT id, model, provider, params_json FROM public.claim_running_batch(10)`,
+    const batch = await db.query<{
+      id: string;
+      model: string;
+      provider: string;
+      params_json: Record<string, unknown>;
+      cost: number;
+      estimated_usd: string;
+    }>(
+      `SELECT id, model, provider, params_json, cost, estimated_usd::text FROM public.claim_running_batch(10)`,
     );
     const batchMap = new Map(batch.rows.map((r) => [r.id, r]));
     assert.equal(batchMap.get(job1Id)?.model, 'seedance-2.6');
     assert.equal(batchMap.get(job1Id)?.provider, 'beatapi');
     assert.deepEqual(batchMap.get(job1Id)?.params_json, { draft: true });
+    assert.equal(batchMap.get(job1Id)?.cost, 782);
+    assert.equal(batchMap.get(job1Id)?.estimated_usd, '7.8165');
     assert.equal(batchMap.get(job2Id)?.model, 'kling-v4.5-preview');
     assert.deepEqual(batchMap.get(job2Id)?.params_json, { draft_task_id: 'task_abc' });
+    assert.equal(batchMap.get(job2Id)?.cost, 190);
+    assert.equal(batchMap.get(job2Id)?.estimated_usd, '1.8912');
 
     // 12. fail_job refunds once & writes refund ledger row; repeat call & finish_job are no-ops
     const fail1 = await db.query<{ ok: boolean }>(`SELECT public.fail_job($1) AS ok`, [job1Id]);
@@ -369,6 +381,28 @@ test('migration applies cleanly on real Postgres and create_job, claim_running_b
       [job2Id],
     );
     assert.deepEqual(job2Ledger.rows, [{ amount: -190, reason: 'job_debit' }]);
+
+    // 13b. reconcile_job_usage applies single partial refund, preserves cost >= 1, and rejects duplicate refund
+    const recApplied1 = await db.query<{ applied: number }>(
+      `SELECT public.reconcile_job_usage($1, 1.5, 9.5, 40, false) AS applied`,
+      [job2Id],
+    );
+    assert.equal(recApplied1.rows[0].applied, 40);
+    const recApplied2 = await db.query<{ applied: number }>(
+      `SELECT public.reconcile_job_usage($1, 1.5, 9.5, 40, false) AS applied`,
+      [job2Id],
+    );
+    assert.equal(recApplied2.rows[0].applied, 0);
+    const balAfterRec = await db.query<{ balance: number }>(`SELECT balance FROM public.wallets WHERE user_id = $1`, [USER_1]);
+    assert.equal(balAfterRec.rows[0].balance, 2000 - 190 + 40);
+    const job2LedgerAfterRec = await db.query<{ amount: number; reason: string }>(
+      `SELECT amount, reason FROM public.ledger WHERE job_id = $1 ORDER BY amount`,
+      [job2Id],
+    );
+    assert.deepEqual(job2LedgerAfterRec.rows, [
+      { amount: -190, reason: 'job_debit' },
+      { amount: 40, reason: 'job_usage_refund' },
+    ]);
 
     // 14. CHECK constraints accept edge adapter values and reject invalid ones
     await db.query(

@@ -2,22 +2,6 @@ name: Deploy Cloudflare Worker
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "replace (preserves all secrets & bindings) or hard-delete"
-        required: true
-        default: "replace"
-        type: choice
-        options:
-          - replace
-          - hard-delete
-  push:
-    branches:
-      - main
-    paths:
-      - "worker/**"
-      - "scripts/deploy-worker.ts"
-      - ".github/workflows/deploy-worker.yml"
 
 concurrency:
   group: deploy-worker-${{ github.ref }}
@@ -53,9 +37,4 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
           CLOUDFLARE_CRON_SCHEDULE: ${{ secrets.CLOUDFLARE_CRON_SCHEDULE }}
-        run: |
-          if [ "${{ github.event.inputs.mode }}" = "hard-delete" ]; then
-            npm run deploy:worker -- --hard-delete
-          else
-            npm run deploy:worker
-          fi
+        run: npm run deploy:worker

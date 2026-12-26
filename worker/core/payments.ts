@@ -1,6 +1,6 @@
 import type { Env } from '../types.ts';
-import { ALLOWED_MFS, MAX_TOPUP_BDT, MAX_WEBHOOK_AGE_SEC, STRICT_UUID_RE } from './config.ts';
-import { authenticatedUserId, db, rpc } from './db.ts';
+import { ALLOWED_MFS, MAX_TOPUP_BDT, MAX_WEBHOOK_AGE_SEC, MIN_TOPUP_BDT_DEFAULT, STRICT_UUID_RE, getMinTopupBdt } from './config.ts';
+import { db, requireAuth, rpc } from './db.ts';
 import { jsonResponse, validHmacHex } from './http.ts';
 
 async function markOrderFailedIfEnabled(env: Env, orderId: string, reason: string): Promise<void> {
@@ -8,7 +8,7 @@ async function markOrderFailedIfEnabled(env: Env, orderId: string, reason: strin
   try {
     await rpc(env, 'fail_order', { p_order: orderId, p_reason: reason });
   } catch (err) {
-    console.log('fail_order skipped', orderId, reason, err instanceof Error ? err.message : String(err));
+    console.log('Could not mark order as failed', orderId, reason, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -27,22 +27,41 @@ async function saveReviewSafe(env: Env, e: Record<string, unknown> | null, reaso
       body: JSON.stringify({ order_id: orderId, trx_id: trxId, amount, reason }),
     });
   } catch (err) {
-    console.log('saveReview failed', reason, err instanceof Error ? err.message : String(err));
+    console.log('Could not save payment review record', reason, err instanceof Error ? err.message : String(err));
   }
 }
 
 export async function handleTopup(req: Request, env: Env): Promise<Response> {
-  const uid = await authenticatedUserId(req, env);
-  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+  const auth = await requireAuth(req, env, 'billing');
+  if (!auth.ok) {
+    return jsonResponse(env, { error: auth.code, message: auth.message }, auth.status);
+  }
+  const uid = auth.principal.userId;
 
+  const minTopup = getMinTopupBdt(env);
   const payload = (await req.json().catch(() => null)) as { amount?: unknown } | null;
   const amount = payload?.amount;
-  if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < 50 || amount > MAX_TOPUP_BDT) {
-    return jsonResponse(env, { error: 'amount' }, 400);
+  if (typeof amount !== 'number' || !Number.isInteger(amount) || amount < minTopup || amount > MAX_TOPUP_BDT) {
+    return jsonResponse(env, { error: 'amount', message: `Please enter a whole amount between ${minTopup} and ${MAX_TOPUP_BDT} BDT.` }, 400);
+  }
+
+  // Fail closed BEFORE consuming rate-limit or creating orphan pending orders
+  if (!env.VT_SECRET_KEY?.trim() || !env.SITE_URL?.trim()) {
+    return jsonResponse(env, { error: 'payments_unconfigured', message: 'Top-up payments are temporarily unavailable. Please try again later.' }, 500);
+  }
+  let validSiteUrl = false;
+  try {
+    const u = new URL(env.SITE_URL);
+    validSiteUrl = u.protocol === 'https:' || u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+  } catch {
+    validSiteUrl = false;
+  }
+  if (!validSiteUrl) {
+    return jsonResponse(env, { error: 'payments_unconfigured', message: 'Top-up payments are temporarily unavailable. Please try again later.' }, 500);
   }
 
   if (!(await rpc<boolean>(env, 'hit_topup', { p_user: uid }))) {
-    return jsonResponse(env, { error: 'rate_limited' }, 429);
+    return jsonResponse(env, { error: 'rate_limited', message: 'Too many top-up attempts. Please wait a moment and try again.' }, 429);
   }
 
   const orderId = await rpc<string>(env, 'create_order', { p_user: uid, p_bdt: amount });
@@ -59,16 +78,16 @@ export async function handleTopup(req: Request, env: Env): Promise<Response> {
       }),
     });
   } catch (err) {
-    console.log('checkout network error', orderId, err instanceof Error ? err.message : String(err));
+    console.log('Network error while creating checkout session', orderId, err instanceof Error ? err.message : String(err));
     await markOrderFailedIfEnabled(env, orderId, 'network_error');
-    return jsonResponse(env, { error: 'checkout' }, 502);
+    return jsonResponse(env, { error: 'checkout', message: 'Unable to start checkout right now. Please try again shortly.' }, 502);
   }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    console.log('checkout failed', orderId, res.status, errText.slice(0, 200));
+    console.log('Checkout session creation failed', orderId, res.status, errText.slice(0, 200));
     await markOrderFailedIfEnabled(env, orderId, `http_${res.status}`);
-    return jsonResponse(env, { error: 'checkout' }, 502);
+    return jsonResponse(env, { error: 'checkout', message: 'Unable to start checkout right now. Please try again shortly.' }, 502);
   }
 
   const session = (await res.json().catch(() => null)) as { checkout_url?: unknown } | null;
@@ -129,7 +148,7 @@ export async function handleVerifyTakaWebhook(req: Request, env: Env): Promise<R
     !e.txn_id.trim() ||
     typeof e.amount !== 'number' ||
     !Number.isInteger(e.amount) ||
-    e.amount < 50 ||
+    e.amount < MIN_TOPUP_BDT_DEFAULT ||
     e.amount > MAX_TOPUP_BDT
   ) {
     await saveReviewSafe(env, e, 'invalid_fields');
@@ -155,9 +174,9 @@ export async function handleVerifyTakaWebhook(req: Request, env: Env): Promise<R
       p_bdt: e.amount,
     });
   } catch (err) {
-    console.log('settle_order failed', e.merchant_order_id, err instanceof Error ? err.message : String(err));
+    console.log('Order settlement failed', e.merchant_order_id, err instanceof Error ? err.message : String(err));
     await saveReviewSafe(env, e, 'settle_failed');
-    return jsonResponse(env, { error: 'settle_failed' }, 500);
+    return jsonResponse(env, { error: 'settle_failed', message: 'Unable to settle payment right now. It has been queued for review.' }, 500);
   }
 
   return jsonResponse(env, { ok: true });

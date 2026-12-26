@@ -1,5 +1,4 @@
 import {
-  IDEMPOTENCY_KEY_RE,
   INPUT_IMAGE_KEY_RE,
   INPUT_KEY_RE,
   INPUT_MEDIA_EXTS,
@@ -7,10 +6,11 @@ import {
   TERMINAL_FAIL_STATUSES,
   computeCreditCost,
   getBeatApiBaseUrl,
+  getDraftFinalUsdPerSec,
   isModelEnabled,
   isMultiModelRpcEnabled,
 } from './core/config.ts';
-import { authenticatedUserId, createSubrequestBudget, db, patchJobs, rpc } from './core/db.ts';
+import { createSubrequestBudget, db, patchJobs, registerWaitUntil, requireAuth, rpc } from './core/db.ts';
 import { agoIso, corsHeaders, isAllowedVideoUrl, jsonResponse, parseSingleByteRange } from './core/http.ts';
 import {
   buildSignedInputUrl,
@@ -29,6 +29,31 @@ import {
   uploadToBeatApiFiles,
   verifyAdminKey,
 } from './core/beatapi-platform.ts';
+import {
+  handleEstimateJob,
+  handleGetMe,
+  handleGetModel,
+  handleGetWallet,
+  handleHealth,
+  handleListJobs,
+  handleListLedger,
+  handleListOrders,
+  handleListShowcase,
+} from './core/account.ts';
+import { apiError, apiHeaders, apiJson, readIdempotencyKey, resolveRequestId } from './core/api.ts';
+import { buildOpenApiSpec, handleDocs } from './core/openapi.ts';
+import { handleCreateApiKey, handleListApiKeys, handleRevokeApiKey } from './core/api-keys.ts';
+import {
+  handleCancelGeneration,
+  handleCreateGeneration,
+  handleEstimateGeneration,
+  handleGetAsset,
+  handleGetCatalogModel,
+  handleGetGeneration,
+  handleListGenerations,
+  handleUnifiedCatalog,
+  pollGenerations,
+} from './core/dynamic-engine.ts';
 import { handleBeatApiExtras } from './core/beatapi-extras.ts';
 import { handleTopup, handleVerifyTakaWebhook } from './core/payments.ts';
 import { getAdapter, listAdapters } from './core/registry.ts';
@@ -45,7 +70,7 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
     if (!isMultiModelRpcEnabled(env) && (job.resolution === '480p' || job.resolution === '1080p')) {
       modelId = 'kling-v4.5-preview';
     } else {
-      console.log('missing model in sendJob (manual review)', job.id, job.resolution);
+      console.log('Job missing model identifier; flagged for review', job.id, job.resolution);
       await patchJobs(
         env,
         `id=eq.${job.id}&review_reason=is.null`,
@@ -57,7 +82,7 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
   }
   const adapter = getAdapter(modelId);
   if (!adapter) {
-    console.log('unsupported model in sendJob', job.id, modelId);
+    console.log('Unsupported model on job dispatch; cancelling job', job.id, modelId);
     await rpc(env, 'fail_job', { p_job: job.id }, budget);
     return;
   }
@@ -77,7 +102,7 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
       env,
     );
   } catch (err) {
-    console.log('provider build request error', job.id, err instanceof Error ? err.message : String(err));
+    console.log('Could not prepare generation request', job.id, err instanceof Error ? err.message : String(err));
     await patchJobs(
       env,
       `id=eq.${job.id}&review_reason=is.null`,
@@ -95,16 +120,25 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
         })()
       : built.body;
 
+  // On retry, resend the EXACT serialized body string stored on first dispatch.
+  const serializedBody = retry && typeof job.outbound_body === 'string' && job.outbound_body.length > 0
+    ? job.outbound_body
+    : JSON.stringify(requestBody);
+
+  if (!retry && built.provider === 'beatapi') {
+    await patchJobs(env, `id=eq.${job.id}`, { outbound_body: serializedBody }, budget).catch(() => {});
+  }
+
   let res: Response;
   try {
     if (budget) budget.take(1);
     res = await fetch(built.url, {
       method: 'POST',
       headers: built.headers,
-      body: JSON.stringify(requestBody),
+      body: serializedBody,
     });
   } catch (err) {
-    console.log('provider send network error', job.id, err instanceof Error ? err.message : String(err));
+    console.log('Network error while dispatching job', job.id, err instanceof Error ? err.message : String(err));
     await patchJobs(
       env,
       `id=eq.${job.id}&review_reason=is.null`,
@@ -127,10 +161,10 @@ async function sendJob(env: Env, job: JobRow, retry = false, budget: SubrequestB
   if (res.ok && typeof taskId === 'string' && taskId.length > 0) {
     await rpc(env, 'set_task', { p_job: job.id, p_task: taskId }, budget);
   } else if (!retry && rejected.includes(res.status)) {
-    console.log('rejected', job.id, modelId, res.status, d?.error?.code, d?.error?.message);
+    console.log('Generation request rejected by provider', job.id, modelId, res.status, d?.error?.code, d?.error?.message);
     await rpc(env, 'fail_job', { p_job: job.id }, budget);
   } else {
-    console.log('ambiguous send result (manual review)', job.id, res.status, d?.error?.code);
+    console.log('Uncertain dispatch response; flagged for review', job.id, res.status, d?.error?.code);
     await patchJobs(
       env,
       `id=eq.${job.id}&review_reason=is.null`,
@@ -170,26 +204,35 @@ async function handleListModels(req: Request, env: Env): Promise<Response> {
 }
 
 async function handleCreateJob(req: Request, env: Env): Promise<Response> {
-  const uid = await authenticatedUserId(req, env);
-  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+  const auth = await requireAuth(req, env, 'generate');
+  if (!auth.ok) {
+    return jsonResponse(env, { error: auth.code, message: auth.message }, auth.status);
+  }
+  const uid = auth.principal.userId;
 
   if (!(await rpc<boolean>(env, 'hit_job_create', { p_user: uid }))) {
-    return jsonResponse(env, { error: 'rate_limited' }, 429);
+    return jsonResponse(env, { error: 'rate_limited', message: 'Too many requests. Please wait a moment and try again.' }, 429);
   }
 
   const body = (await req.json().catch(() => null)) as (RawJobInput & { key?: unknown }) | null;
-  if (!body || typeof body !== 'object') return jsonResponse(env, { error: 'input' }, 400);
+  if (!body || typeof body !== 'object') {
+    return jsonResponse(env, { error: 'input', message: 'Please send a valid JSON request body.' }, 400);
+  }
 
-  const key = body.key;
-  if (typeof key !== 'string' || !IDEMPOTENCY_KEY_RE.test(key)) {
-    return jsonResponse(env, { error: 'input', message: 'Invalid idempotency key' }, 400);
+  const key = readIdempotencyKey(req, body.key);
+  if (!key) {
+    return jsonResponse(
+      env,
+      { error: 'input', message: 'Please provide a valid idempotency key (8–64 letters, numbers, hyphens, or underscores).' },
+      400,
+    );
   }
 
   // Backward-compatible default model for legacy clients that omit "model"
   const modelId = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'kling-v4.5-preview';
   const adapter = getAdapter(modelId);
   if (!adapter) {
-    return jsonResponse(env, { error: 'unsupported_model', message: `Model "${modelId}" is not enabled yet.` }, 400);
+    return jsonResponse(env, { error: 'unsupported_model', message: `The model "${modelId}" is not supported.` }, 400);
   }
 
   if (!isModelEnabled(env, modelId)) {
@@ -197,7 +240,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
       env,
       {
         error: 'model_disabled',
-        message: `Model "${modelId}" is temporarily disabled until multi-model billing migration is enabled (ENABLE_MULTI_MODEL_RPC=true & ALLOW_ALL_MODELS=true).`,
+        message: `The model "${modelId}" is currently unavailable. Please choose another model or try again later.`,
       },
       403,
     );
@@ -215,7 +258,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
       env,
       {
         error: 'model_disabled',
-        message: 'Draft and draft_task_id jobs require ENABLE_MULTI_MODEL_RPC=true so polling routes to BeatAPI.',
+        message: 'Draft video generation is currently unavailable. Please try again later.',
       },
       403,
     );
@@ -223,10 +266,10 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
 
   // Fail closed BEFORE debiting the user or claiming the job if the routed provider key is missing.
   if (spec.provider === 'piapi' && !env.PIAPI_KEY) {
-    return jsonResponse(env, { error: 'provider_config', message: 'PIAPI_KEY is not configured.' }, 500);
+    return jsonResponse(env, { error: 'provider_config', message: 'This generation service is temporarily unavailable. Please try again shortly.' }, 500);
   }
   if (spec.provider === 'beatapi' && !env.BEATAPI_KEY) {
-    return jsonResponse(env, { error: 'provider_config', message: 'BEATAPI_KEY is not configured.' }, 500);
+    return jsonResponse(env, { error: 'provider_config', message: 'This generation service is temporarily unavailable. Please try again shortly.' }, 500);
   }
 
   // For draft -> final jobs, never guess 5s: look up the real completed draft job owned by this user and matching model.
@@ -242,7 +285,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
         env,
         {
           error: 'invalid_draft',
-          message: 'Source job must be your completed draft of the same model.',
+          message: 'Please select a completed draft created with the same model.',
         },
         400,
       );
@@ -253,23 +296,16 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
         env,
         {
           error: 'invalid_draft',
-          message: 'Draft must be no older than 7 days.',
+          message: 'This draft has expired. Drafts remain valid for 7 days.',
         },
         400,
       );
     }
     const realSeconds = Number.isInteger(draftJob.seconds) && draftJob.seconds > 0 ? draftJob.seconds : 0;
     if (!realSeconds) {
-      return jsonResponse(env, { error: 'input', message: 'Draft job duration is missing.' }, 400);
+      return jsonResponse(env, { error: 'input', message: 'Could not determine the duration of the selected draft.' }, 400);
     }
-    const perSec =
-      spec.model === 'kling-v4.5-preview'
-        ? 0.1576
-        : spec.model === 'seedance-2.5'
-          ? spec.resolution === '4K'
-            ? 6.612759 / 8
-            : 3.869168 / 8
-          : 0;
+    const perSec = getDraftFinalUsdPerSec(spec.model, spec.resolution);
     spec.seconds = realSeconds;
     if (perSec > 0) {
       spec.estimatedUsd = Math.round(realSeconds * perSec * 10000) / 10000;
@@ -309,7 +345,7 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     if (cost === null) {
       return jsonResponse(
         env,
-        { error: 'pricing_config', message: 'CREDITS_PER_USD must be between 50 and 10000.' },
+        { error: 'pricing_config', message: 'Pricing is temporarily unavailable. Please try again shortly.' },
         500,
       );
     }
@@ -345,21 +381,21 @@ async function handleCreateJob(req: Request, env: Env): Promise<Response> {
     generate_audio: spec.generateAudio,
     params_json: spec.params,
     created_at: createdRow?.created_at || new Date().toISOString(),
-  }).catch((err) => console.log('send', id, err instanceof Error ? err.message : String(err)));
+  }).catch((err) => console.log('Initial job dispatch failed', id, err instanceof Error ? err.message : String(err)));
 
   return jsonResponse(env, {
     id,
     model: spec.model,
     provider: spec.provider,
-    estimated_usd: spec.estimatedUsd,
     ...(cost !== null ? { cost } : {}),
   });
 }
 
 async function handleReadJobOrVideo(req: Request, env: Env, kind: 'jobs' | 'videos', id: string): Promise<Response> {
   if (!STRICT_UUID_RE.test(id)) return jsonResponse(env, { error: 'invalid_id' }, 400);
-  const uid = await authenticatedUserId(req, env);
-  if (!uid) return jsonResponse(env, { error: 'login' }, 401);
+  const auth = await requireAuth(req, env, 'read');
+  if (!auth.ok) return jsonResponse(env, { error: auth.code, message: auth.message }, auth.status);
+  const uid = auth.principal.userId;
 
   const extraJobCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json,provider_task_id' : '';
   const [job] = await db<JobRow[]>(
@@ -453,9 +489,9 @@ async function flagStuck(env: Env, status: string, minutes: number, reason: stri
       { review_reason: reason },
       budget,
     );
-    if (rows?.length) console.log('REVIEW', reason, rows.map((j) => j.id).join(','));
+    if (rows?.length) console.log('Jobs flagged for review', reason, rows.map((j) => j.id).join(','));
   } catch (err) {
-    console.log('flag failed', reason, err instanceof Error ? err.message : String(err));
+    console.log('Could not flag overdue jobs', reason, err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -539,7 +575,7 @@ async function checkRunningJob(env: Env, j: JobRow, budget: SubrequestBudget): P
 
 async function nextBatch(env: Env, filter: string, limit: number, budget: SubrequestBudget): Promise<JobRow[]> {
   if (!budget.hasBudget(2)) return [];
-  const multiCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json' : '';
+  const multiCols = isMultiModelRpcEnabled(env) ? ',model,provider,params_json,cost,estimated_usd,outbound_body' : '';
   const jobs = await db<JobRow[]>(
     env,
     `jobs?${filter}&order=last_checked_at.asc.nullsfirst&limit=${limit}` +
@@ -568,27 +604,27 @@ async function poll(env: Env): Promise<void> {
     for (const j of running || []) {
       if (!budget.hasBudget(4)) break;
       await checkRunningJob(env, j, budget).catch((err) =>
-        console.log('poll', j.id, err instanceof Error ? err.message : String(err)),
+        console.log('Status check failed for job', j.id, err instanceof Error ? err.message : String(err)),
       );
     }
   } catch (err) {
-    console.log('running batch failed', err instanceof Error ? err.message : String(err));
+    console.log('Running jobs sync failed', err instanceof Error ? err.message : String(err));
   }
 
   try {
     // Protected by BeatAPI Idempotency-Key: job.id and deterministic frame URL expiry from job.created_at.
     // Never retry PiAPI automatically because PiAPI has no Idempotency-Key header.
     const stuckFilter = isMultiModelRpcEnabled(env)
-      ? `status=eq.sending&provider=eq.beatapi&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}`
-      : `status=eq.sending&resolution=eq.1080p&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}`;
+      ? `status=eq.sending&provider=eq.beatapi&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}&or=(review_reason.is.null,review_reason.not.in.(send_config_error,missing_model))`
+      : `status=eq.sending&resolution=eq.1080p&status_at=lt.${agoIso(2)}&created_at=gt.${agoIso(23 * 60)}&or=(review_reason.is.null,review_reason.not.in.(send_config_error,missing_model))`;
     for (const j of await nextBatch(env, stuckFilter, 1, budget)) {
       if (!budget.hasBudget(3)) break;
       await sendJob(env, j, true, budget).catch((err) =>
-        console.log('resend', j.id, err instanceof Error ? err.message : String(err)),
+        console.log('Retry dispatch failed for job', j.id, err instanceof Error ? err.message : String(err)),
       );
     }
   } catch (err) {
-    console.log('stuck batch failed', err instanceof Error ? err.message : String(err));
+    console.log('Pending retry sync failed', err instanceof Error ? err.message : String(err));
   }
 
   try {
@@ -605,13 +641,15 @@ async function poll(env: Env): Promise<void> {
       for (const j of queued || []) {
         if (!budget.hasBudget(4)) break;
         await sendJob(env, j, false, budget).catch((err) =>
-          console.log('send', j.id, err instanceof Error ? err.message : String(err)),
+          console.log('Queued job dispatch failed', j.id, err instanceof Error ? err.message : String(err)),
         );
       }
     }
   } catch (err) {
-    console.log('queued batch failed', err instanceof Error ? err.message : String(err));
+    console.log('Queued jobs sync failed', err instanceof Error ? err.message : String(err));
   }
+
+  await pollGenerations(env, budget);
 }
 
 export default {
@@ -619,37 +657,146 @@ export default {
     await poll(env);
   },
 
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx?: { waitUntil?: (p: Promise<unknown>) => void }): Promise<Response> {
+    if (ctx?.waitUntil) {
+      registerWaitUntil(req, (p) => ctx.waitUntil?.(p));
+    }
     const parsedUrl = new URL(req.url);
-    const { pathname, searchParams } = parsedUrl;
+    const { pathname, searchParams, origin } = parsedUrl;
+    const isV1 = pathname === '/v1' || pathname.startsWith('/v1/');
+    const requestId = resolveRequestId(req);
+
+    const attachV1Headers = (res: Response): Response => {
+      if (!isV1) return res;
+      const headers = new Headers(res.headers);
+      for (const [k, v] of Object.entries(apiHeaders(requestId))) {
+        headers.set(k, v);
+      }
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    };
+
     try {
-      if (req.method === 'OPTIONS') return jsonResponse(env, {});
-      if (req.method === 'GET' && pathname === '/models') return await handleListModels(req, env);
-      if (req.method === 'GET' && pathname === '/catalog') return await handlePublicCatalog(req, env);
-      if (req.method === 'POST' && pathname === '/topup') return await handleTopup(req, env);
-      if (req.method === 'POST' && pathname === '/webhook/verifytaka') return await handleVerifyTakaWebhook(req, env);
-      if (req.method === 'POST' && pathname === '/webhook/beatapi') return await handleBeatApiWebhook(req, env);
-      if (req.method === 'POST' && pathname === '/uploads') {
+      if (req.method === 'OPTIONS') return jsonResponse(env, {}, 200, isV1 ? apiHeaders(requestId) : {});
+
+      // Public discovery, health, and dynamic OpenAPI 3.1 contract
+      if (req.method === 'GET' && (pathname === '/health' || pathname === '/v1/health')) {
+        return handleHealth(env, requestId);
+      }
+      if (req.method === 'GET' && (pathname === '/openapi.json' || pathname === '/v1/openapi.json')) {
+        return apiJson(env, buildOpenApiSpec(env, origin), requestId, 200, { 'Cache-Control': 'public, max-age=300' });
+      }
+      if (req.method === 'GET' && (pathname === '/v1' || pathname === '/v1/docs')) {
+        return handleDocs(env, requestId, origin);
+      }
+
+      // Normalize /v1/* routes so legacy unversioned paths stay 100% backward compatible
+      const routePath = isV1 ? pathname.slice(3) || '/' : pathname;
+
+      // Versioned developer-first endpoints
+      if (isV1) {
+        if (req.method === 'GET' && routePath === '/showcase') return await handleListShowcase(req, env, requestId);
+        if (req.method === 'GET' && routePath === '/me') return await handleGetMe(req, env, requestId);
+        if (req.method === 'GET' && routePath === '/wallet') return await handleGetWallet(req, env, requestId);
+        if (req.method === 'GET' && routePath === '/ledger') return await handleListLedger(req, env, requestId);
+        if (req.method === 'GET' && routePath === '/orders') return await handleListOrders(req, env, requestId);
+        if (req.method === 'POST' && routePath === '/jobs/estimate') {
+          return await handleEstimateJob(req, env, requestId);
+        }
+        if (req.method === 'GET' && routePath === '/jobs') return await handleListJobs(req, env, requestId);
+
+        const modelMatch = routePath.match(/^\/models\/([A-Za-z0-9._-]+)$/);
+        if (req.method === 'GET' && modelMatch) {
+          return await handleGetModel(req, env, requestId, modelMatch[1]);
+        }
+
+        // Unified multi-category catalog (Video + Image + Audio + Text + Workflows)
+        if (req.method === 'GET' && routePath === '/catalog/all') {
+          return await handleUnifiedCatalog(req, env, requestId);
+        }
+        const catModelMatch = routePath.match(/^\/catalog\/(video|image|audio|text)\/([A-Za-z0-9._-]+)$/i);
+        if (req.method === 'GET' && catModelMatch) {
+          return await handleGetCatalogModel(env, requestId, catModelMatch[1], catModelMatch[2]);
+        }
+
+        // Unified billed Image / Audio / Text generations
+        if (req.method === 'POST' && routePath === '/generations/estimate') {
+          return await handleEstimateGeneration(req, env, requestId);
+        }
+        if (req.method === 'POST' && routePath === '/generations') {
+          return await handleCreateGeneration(req, env, requestId);
+        }
+        if (req.method === 'GET' && routePath === '/generations') {
+          return await handleListGenerations(req, env, requestId);
+        }
+        const genCancelMatch = routePath.match(/^\/generations\/([0-9a-f-]{36})\/cancel$/i);
+        if (req.method === 'POST' && genCancelMatch) {
+          return await handleCancelGeneration(req, env, requestId, genCancelMatch[1]);
+        }
+        const genMatch = routePath.match(/^\/generations\/([0-9a-f-]{36})$/i);
+        if (req.method === 'GET' && genMatch) {
+          return await handleGetGeneration(req, env, requestId, genMatch[1]);
+        }
+        const assetMatch = routePath.match(/^\/assets\/([0-9a-f-]{36})$/i);
+        if (req.method === 'GET' && assetMatch) {
+          return await handleGetAsset(req, env, requestId, assetMatch[1]);
+        }
+
+        // Developer API Key management (strictly JWT-only)
+        if (req.method === 'POST' && routePath === '/keys') {
+          return await handleCreateApiKey(req, env, requestId);
+        }
+        if (req.method === 'GET' && routePath === '/keys') {
+          return await handleListApiKeys(req, env, requestId);
+        }
+        const keyDelMatch = routePath.match(/^\/keys\/([0-9a-f-]{36})$/i);
+        if (req.method === 'DELETE' && keyDelMatch) {
+          return await handleRevokeApiKey(req, env, requestId, keyDelMatch[1]);
+        }
+      }
+
+      // Core shared endpoints (both legacy /* and versioned /v1/*)
+      if (req.method === 'GET' && routePath === '/models') {
+        return attachV1Headers(await handleListModels(req, env));
+      }
+      if (req.method === 'GET' && routePath === '/catalog') {
+        return attachV1Headers(await handlePublicCatalog(req, env));
+      }
+      if (req.method === 'POST' && routePath === '/topup') {
+        return attachV1Headers(await handleTopup(req, env));
+      }
+      if (req.method === 'POST' && routePath === '/webhook/verifytaka') {
+        return await handleVerifyTakaWebhook(req, env);
+      }
+      if (req.method === 'POST' && routePath === '/webhook/beatapi') {
+        return await handleBeatApiWebhook(req, env);
+      }
+      if (req.method === 'POST' && routePath === '/uploads') {
         if (searchParams.get('target') === 'beatapi') {
           const auth = await verifyAdminKey(req, env);
-          if (!auth.ok) return jsonResponse(env, { error: auth.error }, auth.status);
-          return await uploadToBeatApiFiles(req, env);
+          if (!auth.ok) return attachV1Headers(jsonResponse(env, { error: auth.error }, auth.status));
+          return attachV1Headers(await uploadToBeatApiFiles(req, env));
         }
-        return await handleUploadInputFrame(req, env);
+        return attachV1Headers(await handleUploadInputFrame(req, env));
       }
-      if (req.method === 'POST' && pathname === '/jobs') return await handleCreateJob(req, env);
+      if (req.method === 'POST' && routePath === '/jobs') {
+        return attachV1Headers(await handleCreateJob(req, env));
+      }
 
-      const cancelMatch = pathname.match(/^\/jobs\/([0-9a-f-]{36})\/cancel$/i);
+      const cancelMatch = routePath.match(/^\/jobs\/([0-9a-f-]{36})\/cancel$/i);
       if (req.method === 'POST' && cancelMatch) {
-        return await handleCancelJob(req, env, cancelMatch[1]);
+        return attachV1Headers(await handleCancelJob(req, env, cancelMatch[1]));
       }
 
-      if (pathname.startsWith('/admin/beatapi/')) {
-        return await handleBeatApiAdmin(req, env, pathname.slice('/admin/beatapi/'.length));
+      if (routePath.startsWith('/admin/beatapi/')) {
+        return attachV1Headers(await handleBeatApiAdmin(req, env, routePath.slice('/admin/beatapi/'.length)));
       }
 
-      if (pathname.startsWith('/ai/')) {
-        return await handleBeatApiExtras(req, env, pathname.slice('/ai/'.length));
+      if (routePath.startsWith('/ai/')) {
+        return attachV1Headers(await handleBeatApiExtras(req, env, routePath.slice('/ai/'.length)));
       }
 
       const inputMatch = pathname.match(INPUT_ROUTE_RE);
@@ -657,15 +804,19 @@ export default {
         return await handleServeInputFrame(req, env, inputMatch[1], inputMatch[2]);
       }
 
-      const jobMatch = pathname.match(/^\/(jobs|videos)\/([0-9a-f-]{36})$/i);
+      const jobMatch = routePath.match(/^\/(jobs|videos)\/([0-9a-f-]{36})$/i);
       if ((req.method === 'GET' || req.method === 'HEAD') && jobMatch) {
-        return await handleReadJobOrVideo(req, env, jobMatch[1] as 'jobs' | 'videos', jobMatch[2]);
+        return attachV1Headers(await handleReadJobOrVideo(req, env, jobMatch[1] as 'jobs' | 'videos', jobMatch[2]));
       }
 
-      return jsonResponse(env, { error: 'not_found' }, 404);
+      return isV1
+        ? apiError(env, requestId, 'not_found', 'The requested endpoint was not found.', 404)
+        : jsonResponse(env, { error: 'not_found' }, 404);
     } catch (err) {
-      console.log('unhandled worker error', err instanceof Error ? err.message : String(err));
-      return jsonResponse(env, { error: 'server' }, 500);
+      console.log('Unexpected server error', requestId, err instanceof Error ? err.message : String(err));
+      return isV1
+        ? apiError(env, requestId, 'server', 'Something went wrong on our end. Please try again later.', 500)
+        : jsonResponse(env, { error: 'server' }, 500);
     }
   },
 };

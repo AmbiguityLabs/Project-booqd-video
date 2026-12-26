@@ -30,7 +30,7 @@ test('baseline schema enforces RLS, service_role-only RPCs, payment safety, and 
       assert.equal(row.rowsecurity, true, `RLS must be enabled on public.${row.tablename}`);
     }
 
-    // 2. All 11 RPCs are executable by service_role ONLY
+    // 2. All 12 RPCs are executable by service_role ONLY
     const fns = [
       'public.hit_job_create(uuid)',
       'public.hit_topup(uuid)',
@@ -43,6 +43,7 @@ test('baseline schema enforces RLS, service_role-only RPCs, payment safety, and 
       'public.claim_running_batch(integer)',
       'public.fail_job(uuid)',
       'public.finish_job(uuid, text)',
+      'public.reconcile_job_usage(uuid, numeric, numeric, integer, boolean)',
     ];
     for (const fn of fns) {
       const perms = await db.query<{ svc: boolean; anon: boolean; auth: boolean }>(
@@ -147,6 +148,47 @@ test('baseline schema enforces RLS, service_role-only RPCs, payment safety, and 
         [USER_1, o1],
       ),
     );
+    await assert.rejects(() =>
+      db.query(
+        `INSERT INTO public.ledger (user_id, job_id, amount, reason) VALUES ($1, $2, -10, 'job_usage_refund')`,
+        [USER_1, j1],
+      ),
+    );
+
+    // 8. Usage reconciliation: partial refund capped at cost-1, idempotent on repeat, and undercharge review flag
+    const rec1 = await db.query<{ applied: number }>(
+      `SELECT public.reconcile_job_usage($1, 0.5, 4.5, 999, false) AS applied`,
+      [j1],
+    );
+    assert.equal(rec1.rows[0].applied, 119); // j1.cost = 120, capped at cost - 1
+    const rec2 = await db.query<{ applied: number }>(
+      `SELECT public.reconcile_job_usage($1, 0.5, 4.5, 50, false) AS applied`,
+      [j1],
+    );
+    assert.equal(rec2.rows[0].applied, 0);
+
+    const wAfterRec = await db.query<{ balance: number }>(`SELECT balance FROM public.wallets WHERE user_id = $1`, [USER_1]);
+    assert.equal(wAfterRec.rows[0].balance, 500 - 120 + 119);
+
+    const usageRefundRows = await db.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt FROM public.ledger WHERE job_id = $1 AND reason = 'job_usage_refund'`,
+      [j1],
+    );
+    assert.equal(usageRefundRows.rows[0].cnt, 1);
+
+    const recUnder = await db.query<{ applied: number }>(
+      `SELECT public.reconcile_job_usage($1, 1.25, 5.0, 0, true) AS applied`,
+      [j1],
+    );
+    assert.equal(recUnder.rows[0].applied, 0);
+    const j1Meta = await db.query<{ actual_usd: string; actual_billable_seconds: string; refunded_credits: number; review_reason: string }>(
+      `SELECT actual_usd::text, actual_billable_seconds::text, refunded_credits, review_reason FROM public.jobs WHERE id = $1`,
+      [j1],
+    );
+    assert.equal(j1Meta.rows[0].actual_usd, '0.5000');
+    assert.equal(j1Meta.rows[0].actual_billable_seconds, '4.50');
+    assert.equal(j1Meta.rows[0].refunded_credits, 119);
+    assert.equal(j1Meta.rows[0].review_reason, 'undercharged_usage');
   } finally {
     await db.close();
   }

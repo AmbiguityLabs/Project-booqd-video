@@ -8,8 +8,8 @@
     "build": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.js",
     "build:worker": "esbuild worker/index.ts --bundle --platform=neutral --format=esm --target=es2022 --outfile=dist/worker.js",
     "deploy:worker": "tsx scripts/deploy-worker.ts",
-    "test": "tsx --test tests/worker.test.ts tests/migration.pg.test.ts tests/schema.pg.test.ts",
-    "test:db": "tsx --test tests/migration.pg.test.ts tests/schema.pg.test.ts",
+    "test": "tsx --test tests/worker.test.ts tests/developer-api.test.ts tests/dynamic-platform.test.ts tests/hardening-fixes.test.ts tests/migration.pg.test.ts tests/schema.pg.test.ts tests/live-upgrade.pg.test.ts tests/dynamic-platform.pg.test.ts tests/hardening-fixes.pg.test.ts",
+    "test:db": "tsx --test tests/migration.pg.test.ts tests/schema.pg.test.ts tests/live-upgrade.pg.test.ts tests/dynamic-platform.pg.test.ts tests/hardening-fixes.pg.test.ts",
     "start": "node dist/server.js",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"

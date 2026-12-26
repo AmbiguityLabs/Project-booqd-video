@@ -36,7 +36,12 @@ export interface Env {
   BEATAPI_WEBHOOK_SECRET?: string; // Per-key callback secret (GET /v1/webhooks/default/secret) or whsec_* endpoint secret
   BEATAPI_CALLBACK_URL?: string;   // Optional public HTTPS URL (e.g. https://api.example.com/webhook/beatapi) auto-sent on BeatAPI creates
   ENABLE_BEATAPI_EXTRAS?: string;  // Set "true" to enable /ai/* BeatAPI product routes (image/audio/workflow/moderation/decisions/realtime)
-  DEPLOY_ADMIN_KEY?: string;       // Optional admin bearer key protecting /admin/beatapi/* ops endpoints on the Worker
+  ENABLE_USAGE_RECONCILIATION?: string; // Set "true" after adding reconcile_job_usage RPC to reconcile actual BeatAPI usage
+  ENABLE_DYNAMIC_GENERATIONS?: string;  // Set "true" after running 20261226_dynamic_platform.sql to unlock billed image/audio/text /v1/generations
+  ENABLE_API_KEYS?: string;             // Set "true" after running 20261226_dynamic_platform.sql to unlock /v1/keys (vk_live_...)
+  PAUSE_NEW_GENERATIONS?: string;       // Set "true" to pause new paid /v1/generations while keeping settlement/polling active
+  MIN_TOPUP_BDT?: string;               // Optional integer min deposit BDT (50..50000; default 50 to match current DB constraint)
+  DEPLOY_ADMIN_KEY?: string;            // Optional admin bearer key protecting /admin/beatapi/* ops endpoints on the server
 }
 
 export interface BeatApiUsage {
@@ -136,7 +141,9 @@ export interface JobRow {
   status?: string;
   video_key?: string | null;
   cost?: number;
+  estimated_usd?: number | null;
   review_reason?: string | null;
+  outbound_body?: string | null;
   created_at?: string;
 }
 
