@@ -9,6 +9,7 @@ import {
   MAX_UPLOAD_BYTES_PER_HOUR,
   MAX_UPLOADS_PER_HOUR,
   MAX_UPLOADS_PER_MINUTE,
+  R2_MULTIPART_PART_BYTES,
   STRICT_UUID_RE,
   getApiBaseUrl,
   getInputSigningSecret,
@@ -348,13 +349,67 @@ export async function streamVideoToR2(
   const reader = videoResponse.body?.getReader();
   if (!reader) throw new Error('empty_video_body');
 
+  // When Content-Length is absent, stream via R2 Multipart Upload (8 MiB parts) so 4K/long videos
+  // up to maxVideoBytes succeed without exhausting the 128 MB Worker memory limit.
+  if (typeof env.VIDEOS.createMultipartUpload === 'function') {
+    const upload = await env.VIDEOS.createMultipartUpload(key, { httpMetadata: { contentType } });
+    const parts: { partNumber: number; etag: string }[] = [];
+    let partNumber = 1;
+    let total = 0;
+    let pending: Uint8Array[] = [];
+    let pendingBytes = 0;
+
+    const flushPart = async (): Promise<void> => {
+      if (pendingBytes === 0) return;
+      const merged = pending.length === 1 ? pending[0] : new Uint8Array(pendingBytes);
+      if (pending.length > 1) {
+        let offset = 0;
+        for (const chunk of pending) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      }
+      pending = [];
+      pendingBytes = 0;
+      const uploaded = await upload.uploadPart(partNumber++, merged);
+      parts.push(uploaded);
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxVideoBytes) {
+          throw new Error(`media_too_large_unbounded:${total}`);
+        }
+        pending.push(value);
+        pendingBytes += value.byteLength;
+        if (pendingBytes >= R2_MULTIPART_PART_BYTES) {
+          await flushPart();
+        }
+      }
+      if (total === 0) {
+        throw new Error('empty_video_body');
+      }
+      await flushPart();
+      await upload.complete(parts);
+      return;
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      await upload.abort().catch(() => {});
+      throw err;
+    }
+  }
+
   const chunks: Uint8Array[] = [];
   let total = 0;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
-    if (total > MAX_BUFFERED_VIDEO_BYTES) {
+    if (total > Math.min(maxVideoBytes, MAX_BUFFERED_VIDEO_BYTES)) {
       await reader.cancel().catch(() => {});
       chunks.length = 0;
       throw new Error(`media_too_large_unbounded:${total}`);

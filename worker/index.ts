@@ -26,6 +26,7 @@ import {
   handleCancelJob,
   handlePublicCatalog,
   resolveBeatApiCallbackUrl,
+  toRetailLivePricing,
   uploadToBeatApiFiles,
   verifyAdminKey,
 } from './core/beatapi-platform.ts';
@@ -195,7 +196,7 @@ async function handleListModels(req: Request, env: Env): Promise<Response> {
             availability: live?.availability ?? null,
             availability_checked_at: live?.availability_checked_at ?? null,
             contract_version: live?.contract_version ?? null,
-            live_pricing: live?.live_pricing ?? [],
+            live_pricing: toRetailLivePricing(live?.live_pricing ?? [], env),
           }
         : {}),
     };

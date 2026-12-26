@@ -148,13 +148,62 @@ function inferImagePricePreview(
   category: 'image' | 'audio',
   groups: PricingGroup[],
   allIds: string[],
-): { min_usd: number | null; max_usd: number | null; spec_count: number } {
+  env: Env,
+): { min_credits: number | null; max_credits: number | null; min_bdt: number | null; max_bdt: number | null; spec_count: number } {
   const specs = findPricingSpecsForModel(model.id, model.price_key, category, groups, allIds);
-  const prices = specs
-    .map((s) => s.beatapiUsd)
-    .filter((n) => typeof n === 'number' && Number.isFinite(n) && n > 0);
-  if (!prices.length) return { min_usd: null, max_usd: null, spec_count: 0 };
-  return { min_usd: Math.min(...prices), max_usd: Math.max(...prices), spec_count: prices.length };
+  const credits = specs
+    .map((s) => computeCreditCost(s.beatapiUsd, env))
+    .filter((n): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0);
+  if (!credits.length) {
+    return { min_credits: null, max_credits: null, min_bdt: null, max_bdt: null, spec_count: 0 };
+  }
+  const minCredits = Math.min(...credits);
+  const maxCredits = Math.max(...credits);
+  return {
+    min_credits: minCredits,
+    max_credits: maxCredits,
+    min_bdt: safeCostToBdt(minCredits),
+    max_bdt: safeCostToBdt(maxCredits),
+    spec_count: credits.length,
+  };
+}
+
+function toRetailTextRates(
+  meta: TextModelMeta,
+  isFree: boolean,
+  env: Env,
+): {
+  input_credits_per_million: number | null;
+  output_credits_per_million: number | null;
+  input_bdt_per_million: number | null;
+  output_bdt_per_million: number | null;
+} {
+  if (isFree) {
+    return {
+      input_credits_per_million: 0,
+      output_credits_per_million: 0,
+      input_bdt_per_million: 0,
+      output_bdt_per_million: 0,
+    };
+  }
+  const inCredits =
+    typeof meta.input_usd_per_million === 'number' && meta.input_usd_per_million > 0
+      ? computeCreditCost(meta.input_usd_per_million, env)
+      : meta.input_usd_per_million === 0
+        ? 0
+        : null;
+  const outCredits =
+    typeof meta.output_usd_per_million === 'number' && meta.output_usd_per_million > 0
+      ? computeCreditCost(meta.output_usd_per_million, env)
+      : meta.output_usd_per_million === 0
+        ? 0
+        : null;
+  return {
+    input_credits_per_million: inCredits,
+    output_credits_per_million: outCredits,
+    input_bdt_per_million: safeCostToBdt(inCredits),
+    output_bdt_per_million: safeCostToBdt(outCredits),
+  };
 }
 
 function serializeGeneration(row: GenerationRow): Record<string, unknown> {
@@ -310,7 +359,7 @@ export async function handleUnifiedCatalog(req: Request, env: Env, requestId: st
   }));
 
   const images = snap.images.map((m) => {
-    const range = inferImagePricePreview(m, 'image', snap.pricingGroups, imageIds);
+    const range = inferImagePricePreview(m, 'image', snap.pricingGroups, imageIds, env);
     return {
       id: m.id,
       category: 'image',
@@ -318,13 +367,13 @@ export async function handleUnifiedCatalog(req: Request, env: Env, requestId: st
       availability: m.availability ?? null,
       requires_topup: m.requires_topup ?? true,
       price_key: m.price_key ?? m.id,
-      pricing_usd: range,
+      pricing: range,
       ...(includeSchema ? { input_schema: m.input_schema ?? null } : {}),
     };
   });
 
   const audios = snap.audios.map((m) => {
-    const range = inferImagePricePreview(m, 'audio', snap.pricingGroups, audioIds);
+    const range = inferImagePricePreview(m, 'audio', snap.pricingGroups, audioIds, env);
     return {
       id: m.id,
       category: 'audio',
@@ -332,7 +381,7 @@ export async function handleUnifiedCatalog(req: Request, env: Env, requestId: st
       availability: m.availability ?? null,
       requires_topup: m.requires_topup ?? true,
       price_key: m.price_key ?? m.id,
-      pricing_usd: range,
+      pricing: range,
       ...(includeSchema ? { input_schema: m.input_schema ?? null } : {}),
     };
   });
@@ -347,8 +396,7 @@ export async function handleUnifiedCatalog(req: Request, env: Env, requestId: st
       enabled: isFree ? Boolean(env.BEATAPI_KEY?.trim()) : dynEnabled && Boolean(env.BEATAPI_KEY?.trim()),
       context_length: m.context_length ?? null,
       max_output_tokens: m.max_output_tokens ?? null,
-      input_usd_per_million: isFree ? 0 : m.input_usd_per_million ?? null,
-      output_usd_per_million: isFree ? 0 : m.output_usd_per_million ?? null,
+      ...toRetailTextRates(m, isFree, env),
       capabilities: m.capabilities ?? [],
       modalities: m.modalities ?? null,
       description: m.description ?? null,
@@ -461,7 +509,6 @@ export async function handleGetCatalogModel(
             return {
               id: s.id,
               spec: s.spec,
-              usd: s.beatapiUsd,
               cost_credits: credits,
               estimated_bdt: safeCostToBdt(credits),
             };
@@ -477,16 +524,18 @@ export async function handleGetCatalogModel(
   const foundText = snap.texts.find((m) => m.id === modelId);
   if (!foundText) return apiError(env, requestId, 'not_found', `Text model "${modelId}" was not found.`, 404);
   const isFree = FREE_TEXT_MODELS.has(foundText.id) || foundText.id.endsWith('-free');
+  const publicText = { ...(foundText as unknown as Record<string, unknown>) };
+  delete publicText.input_usd_per_million;
+  delete publicText.output_usd_per_million;
   return apiJson(
     env,
     {
       data: {
-        ...foundText,
+        ...publicText,
         category: 'text',
         is_free: isFree,
         enabled: isFree ? Boolean(env.BEATAPI_KEY?.trim()) : isDynamicGenerationsEnabled(env) && Boolean(env.BEATAPI_KEY?.trim()),
-        input_usd_per_million: isFree ? 0 : foundText.input_usd_per_million ?? null,
-        output_usd_per_million: isFree ? 0 : foundText.output_usd_per_million ?? null,
+        ...toRetailTextRates(foundText, isFree, env),
       },
     },
     requestId,

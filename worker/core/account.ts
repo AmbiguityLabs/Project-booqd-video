@@ -7,7 +7,7 @@ import {
   parsePagination,
   validateEnumParam,
 } from './api.ts';
-import { fetchLiveVideoMetadata } from './beatapi-platform.ts';
+import { fetchLiveVideoMetadata, toRetailLivePricing } from './beatapi-platform.ts';
 import {
   INPUT_IMAGE_KEY_RE,
   computeCreditCost,
@@ -153,7 +153,7 @@ export async function handleGetModel(req: Request, env: Env, requestId: string, 
             availability: live?.availability ?? null,
             availability_checked_at: live?.availability_checked_at ?? null,
             contract_version: live?.contract_version ?? null,
-            live_pricing: live?.live_pricing ?? [],
+            live_pricing: toRetailLivePricing(live?.live_pricing ?? [], env),
           }
         : {}),
     },

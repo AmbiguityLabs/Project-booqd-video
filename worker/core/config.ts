@@ -5,8 +5,9 @@ export const MAX_TOPUP_BDT = 50_000;
 export const API_KEY_PREFIX = 'vk_live_';
 export const API_KEY_RE = /^vk_live_[A-Za-z0-9]{32,64}$/;
 export const MAX_ACTIVE_API_KEYS_PER_USER = 10;
-export const MAX_VIDEO_BYTES = 100 * 1024 * 1024;          // 100 MB when Content-Length is known (zero-copy stream)
-export const MAX_BUFFERED_VIDEO_BYTES = 32 * 1024 * 1024;  // 32 MB when Content-Length is absent (safe for 128 MB isolate RAM)
+export const MAX_VIDEO_BYTES = 500 * 1024 * 1024;          // 500 MB max streamed video size (configurable via MAX_VIDEO_MB)
+export const MAX_BUFFERED_VIDEO_BYTES = 64 * 1024 * 1024;  // 64 MB fallback only if multipart upload API is unavailable
+export const R2_MULTIPART_PART_BYTES = 8 * 1024 * 1024;    // 8 MiB R2 multipart chunk (>= 5 MiB R2 min, safe for 128 MB RAM)
 export const MAX_INPUT_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_INPUT_VIDEO_BYTES = 25 * 1024 * 1024;
 export const MAX_INPUT_AUDIO_BYTES = 15 * 1024 * 1024;
@@ -58,7 +59,7 @@ export function isModelEnabled(env: Env, modelId: string): boolean {
 
 export function getMaxVideoBytes(env: Env): number {
   const rawMb = Number(env.MAX_VIDEO_MB);
-  if (Number.isFinite(rawMb) && rawMb >= 10 && rawMb <= 500) {
+  if (Number.isFinite(rawMb) && rawMb >= 10 && rawMb <= 1000) {
     return Math.floor(rawMb * 1024 * 1024);
   }
   return MAX_VIDEO_BYTES;

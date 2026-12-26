@@ -1953,21 +1953,46 @@ test('GET /models?live=true merges live availability/pricing and GET /catalog re
       const liveRes = await worker.fetch(new Request('https://api.example.com/models?live=true'), env);
       assert.equal(liveRes.status, 200);
       const liveBody = (await liveRes.json()) as {
-        data: { id: string; availability: string; contract_version: number; live_pricing: { beatapiUsd: number }[] }[];
+        data: {
+          id: string;
+          availability: string;
+          contract_version: number;
+          live_pricing: { beatapiUsd?: number; official?: number; cost_credits: number; estimated_bdt: number }[];
+        }[];
       };
       const k45 = liveBody.data.find((m) => m.id === 'kling-v4.5-preview')!;
       assert.equal(k45.availability, 'available');
       assert.equal(k45.contract_version, 2);
-      assert.equal(k45.live_pricing[0]?.beatapiUsd, 0.1576);
+      assert.equal(k45.live_pricing[0]?.beatapiUsd, undefined);
+      assert.equal(k45.live_pricing[0]?.official, undefined);
+      assert.ok(k45.live_pricing[0]?.cost_credits > 0);
+      assert.ok(k45.live_pricing[0]?.estimated_bdt > 0);
 
-      const catRes = await worker.fetch(new Request('https://api.example.com/catalog?pricing=true'), env);
+      // Public /catalog?pricing=true is blocked without admin key
+      const unauthCatRes = await worker.fetch(new Request('https://api.example.com/catalog?pricing=true'), env);
+      assert.equal(unauthCatRes.status, 403);
+
+      // Public /catalog works without wholesale pricing
+      const pubCatRes = await worker.fetch(new Request('https://api.example.com/catalog'), env);
+      assert.equal(pubCatRes.status, 200);
+      const pubCatJson = (await pubCatRes.json()) as Record<string, unknown>;
+      assert.ok(pubCatJson.video);
+      assert.ok(pubCatJson.image);
+      assert.ok(pubCatJson.audio);
+      assert.ok(pubCatJson.workflows);
+      assert.ok(pubCatJson.text);
+      assert.equal(pubCatJson.pricing, undefined);
+
+      // Admin /catalog?pricing=true succeeds with DEPLOY_ADMIN_KEY
+      const adminEnv = { ...env, DEPLOY_ADMIN_KEY: 'adm_secret_123' };
+      const catRes = await worker.fetch(
+        new Request('https://api.example.com/catalog?pricing=true', {
+          headers: { Authorization: 'Bearer adm_secret_123' },
+        }),
+        adminEnv,
+      );
       assert.equal(catRes.status, 200);
       const catJson = (await catRes.json()) as Record<string, unknown>;
-      assert.ok(catJson.video);
-      assert.ok(catJson.image);
-      assert.ok(catJson.audio);
-      assert.ok(catJson.workflows);
-      assert.ok(catJson.text);
       assert.ok(catJson.pricing);
     },
   );

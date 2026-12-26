@@ -216,3 +216,73 @@ test('20261227_hardening_fixes.sql fixes trigger wipe, daily cap, partial/queued
     await db.close();
   }
 });
+
+test('20261228_five_fixes.sql: fail_job_partial handles partial/zero video failure refunds and restricts execute', async () => {
+  const db = new PGlite();
+  try {
+    const sql2028 = fs.readFileSync(new URL('../supabase/migrations/20261228_five_fixes.sql', import.meta.url), 'utf8');
+    await db.exec(`
+      DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+      DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+      DO $$ BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+      CREATE TABLE public.wallets (
+        user_id uuid PRIMARY KEY,
+        balance bigint NOT NULL DEFAULT 0 CHECK (balance >= 0)
+      );
+      CREATE TABLE public.ledger (
+        id bigserial PRIMARY KEY,
+        user_id uuid NOT NULL,
+        delta bigint NOT NULL,
+        balance_after bigint NOT NULL,
+        reason text NOT NULL,
+        ref text,
+        UNIQUE (reason, ref)
+      );
+      CREATE TABLE public.jobs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL,
+        status text NOT NULL,
+        cost bigint NOT NULL,
+        review_reason text
+      );
+      INSERT INTO public.wallets (user_id, balance) VALUES ('${USER_1}', 0);
+      INSERT INTO public.jobs (id, user_id, status, cost) VALUES
+        ('aaaa1111-1111-4111-8111-111111111111', '${USER_1}', 'running', 10000),
+        ('bbbb2222-2222-4222-8222-222222222222', '${USER_1}', 'running', 5000);
+    `);
+    await db.exec(sql2028);
+
+    // Partial refund: 10000 cost - 1800 moderation charge = 8200 refunded
+    const r1 = (await db.query<{ r: string }>(`SELECT public.fail_job_partial('aaaa1111-1111-4111-8111-111111111111', 1800, 0.01)::text AS r`)).rows[0].r;
+    assert.equal(r1, '8200');
+    const j1 = (await db.query<{ status: string; review_reason: string; refunded_credits: string; actual_usd: string }>(
+      `SELECT status, review_reason, refunded_credits::text, actual_usd::text FROM public.jobs WHERE id = 'aaaa1111-1111-4111-8111-111111111111'`,
+    )).rows[0];
+    assert.equal(j1.status, 'failed');
+    assert.equal(j1.review_reason, 'partial_failure_charge');
+    assert.equal(j1.refunded_credits, '8200');
+    assert.equal(j1.actual_usd, '0.0100');
+
+    // Second call is idempotent (0 refunded)
+    const r1Again = (await db.query<{ r: string }>(`SELECT public.fail_job_partial('aaaa1111-1111-4111-8111-111111111111', 0, 0)::text AS r`)).rows[0].r;
+    assert.equal(r1Again, '0');
+
+    // Full charge retained -> refund = 0, no ledger row created
+    const r2 = (await db.query<{ r: string }>(`SELECT public.fail_job_partial('bbbb2222-2222-4222-8222-222222222222', 5000, 0.03)::text AS r`)).rows[0].r;
+    assert.equal(r2, '0');
+    const c2 = (await db.query<{ c: string }>(`SELECT count(*)::text AS c FROM public.ledger WHERE ref = 'bbbb2222-2222-4222-8222-222222222222'`)).rows[0].c;
+    assert.equal(c2, '0');
+
+    // Balance matches 8200 exactly
+    const bal = (await db.query<{ b: string }>(`SELECT balance::text AS b FROM public.wallets WHERE user_id = '${USER_1}'`)).rows[0].b;
+    assert.equal(bal, '8200');
+
+    // authenticated cannot execute fail_job_partial
+    await db.exec(`SET ROLE authenticated`);
+    await assert.rejects(() => db.query(`SELECT public.fail_job_partial('aaaa1111-1111-4111-8111-111111111111', 0)`), /permission denied/);
+    await db.exec(`RESET ROLE`);
+  } finally {
+    await db.close();
+  }
+});

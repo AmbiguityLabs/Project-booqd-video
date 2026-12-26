@@ -3,6 +3,17 @@ export interface R2ObjectLike {
   body: ReadableStream<Uint8Array>;
 }
 
+export interface R2UploadedPartLike {
+  partNumber: number;
+  etag: string;
+}
+
+export interface R2MultipartUploadLike {
+  uploadPart(partNumber: number, value: Uint8Array): Promise<R2UploadedPartLike>;
+  complete(uploadedParts: R2UploadedPartLike[]): Promise<void>;
+  abort(): Promise<void>;
+}
+
 export interface R2BucketLike {
   head(key: string): Promise<{ size: number } | null>;
   get(key: string, options?: { range?: { offset: number; length: number } }): Promise<R2ObjectLike | null>;
@@ -11,6 +22,10 @@ export interface R2BucketLike {
     value: ReadableStream<Uint8Array> | Uint8Array | Blob | null,
     options?: { httpMetadata?: { contentType?: string } },
   ): Promise<void>;
+  createMultipartUpload?(
+    key: string,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<R2MultipartUploadLike>;
 }
 
 export interface Env {

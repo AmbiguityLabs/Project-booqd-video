@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../worker/index.ts';
 import { createSubrequestBudget } from '../worker/core/db.ts';
+import { completeBeatApiTask } from '../worker/core/beatapi-platform.ts';
 import { completeBeatApiGeneration, pollGenerations } from '../worker/core/dynamic-engine.ts';
+import { streamVideoToR2 } from '../worker/core/media.ts';
 import {
   estimateMediaUsd,
   estimateTextTokens,
   validateAgainstJsonSchema,
+  validateOutputCount,
   type PricingGroup,
 } from '../worker/core/schema-validator.ts';
 import type { Env, R2BucketLike } from '../worker/types.ts';
@@ -420,3 +423,204 @@ test('POST /ai/text strips extra body keys (no spread) and caps max_tokens', asy
     },
   );
 });
+
+test('streamVideoToR2 streams unknown-length video over 32MB via R2 multipart upload and aborts on oversize', async () => {
+  const uploadedParts: { partNumber: number; size: number }[] = [];
+  let completed = false;
+  let aborted = false;
+
+  const r2: R2BucketLike = {
+    async head() { return null; },
+    async get() { return null; },
+    async put() {},
+    async createMultipartUpload() {
+      return {
+        async uploadPart(partNumber, value) {
+          uploadedParts.push({ partNumber, size: value.byteLength });
+          return { partNumber, etag: `etag-${partNumber}` };
+        },
+        async complete(parts) {
+          assert.equal(parts.length, uploadedParts.length);
+          completed = true;
+        },
+        async abort() {
+          aborted = true;
+        },
+      };
+    },
+  };
+
+  // Stream 40 MB in 5 MB chunks with NO Content-Length header
+  const chunk = new Uint8Array(5 * 1024 * 1024);
+  let sent = 0;
+  const stream40mb = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= 8) { controller.close(); return; }
+      sent++;
+      controller.enqueue(chunk);
+    },
+  });
+  await streamVideoToR2(makeEnv({ VIDEOS: r2, MAX_VIDEO_MB: '50' }), `${OWNER_UID}/big.mp4`, new Response(stream40mb), 'video/mp4');
+  assert.equal(completed, true);
+  assert.equal(aborted, false);
+  const totalBytes = uploadedParts.reduce((s, p) => s + p.size, 0);
+  assert.equal(totalBytes, 40 * 1024 * 1024);
+  assert.ok(uploadedParts.every((p, idx) => idx === uploadedParts.length - 1 || p.size >= 5 * 1024 * 1024));
+
+  // Oversize (> MAX_VIDEO_MB=10) aborts cleanly
+  completed = false;
+  aborted = false;
+  let sent2 = 0;
+  const stream15mb = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent2 >= 3) { controller.close(); return; }
+      sent2++;
+      controller.enqueue(chunk);
+    },
+  });
+  await assert.rejects(
+    () => streamVideoToR2(makeEnv({ VIDEOS: r2, MAX_VIDEO_MB: '10' }), `${OWNER_UID}/too-big.mp4`, new Response(stream15mb), 'video/mp4'),
+    /media_too_large_unbounded/,
+  );
+  assert.equal(completed, false);
+  assert.equal(aborted, true);
+});
+
+test('validateOutputCount and estimateMediaUsd reject conflicting count aliases (n + num_images)', () => {
+  const conflict = validateOutputCount({ n: 1, num_images: 16 });
+  assert.equal(conflict.ok, false);
+  assert.equal(validateOutputCount({ n: 4, count: 4 }).ok, false);
+
+  const groups: PricingGroup[] = [
+    { category: 'image', model: 'Flux', specs: [{ id: 'flux-1k', spec: '1 image', beatapiUsd: 0.02 }] },
+  ];
+  assert.equal(
+    estimateMediaUsd('image', 'flux', 'flux', { prompt: 'x', n: 1, num_images: 16 }, groups, ['flux']),
+    null,
+  );
+  const ok = estimateMediaUsd('image', 'flux', 'flux', { prompt: 'x', num_images: 3 }, groups, ['flux']);
+  assert.equal(ok?.estimatedUsd, 0.06);
+});
+
+test('completeBeatApiTask calls fail_job_partial on failed video carrying moderation/settled charge', async () => {
+  const env = makeEnv();
+  let seenRpc = '';
+  let seenArgs: Record<string, unknown> = {};
+  await withMockFetch(
+    (url, init) => {
+      if (url.includes('/rest/v1/rpc/')) {
+        seenRpc = url.split('/rest/v1/rpc/')[1];
+        seenArgs = JSON.parse(String(init?.body || '{}'));
+        return json(8200);
+      }
+      return json({ error: 'unexpected', url }, 500);
+    },
+    async () => {
+      const res = await completeBeatApiTask(
+        env,
+        { id: GEN_ID, user_id: OWNER_UID, status: 'running', cost: 10000 } as never,
+        { status: 'moderated', usage: { credits_settled: 0.01 } },
+        null,
+      );
+      assert.equal(res.action, 'failed');
+      assert.equal(seenRpc, 'fail_job_partial');
+      assert.equal(seenArgs.p_charged_credits, 1800);
+      assert.equal(seenArgs.p_actual_usd, 0.01);
+      assert.equal(res.refunded_credits, 8200);
+    },
+  );
+});
+
+test('admin review endpoints require DEPLOY_ADMIN_KEY and support list + full/partial refunds', async () => {
+  const env = makeEnv({ DEPLOY_ADMIN_KEY: 'adm_key_xyz' });
+  await withMockFetch(
+    (url, init) => {
+      if (url.includes('/rest/v1/jobs?review_reason=not.is.null')) {
+        return json([{ id: GEN_ID, status: 'running', review_reason: 'send_unknown', cost: 5000 }]);
+      }
+      if (url.includes('/rest/v1/generations?review_reason=not.is.null')) {
+        return json([]);
+      }
+      if (url.endsWith('/rest/v1/rpc/fail_job_partial')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        assert.equal(body.p_charged_credits, 1000);
+        return json(4000);
+      }
+      if (url.endsWith('/rest/v1/rpc/fail_generation')) {
+        return json(true);
+      }
+      return json({ error: 'unexpected', url }, 500);
+    },
+    async () => {
+      const unauth = await worker.fetch(new Request('https://api.example.com/admin/beatapi/reviews'), env);
+      assert.equal(unauth.status, 401);
+
+      const listRes = await worker.fetch(
+        new Request('https://api.example.com/admin/beatapi/reviews', {
+          headers: { Authorization: 'Bearer adm_key_xyz' },
+        }),
+        env,
+      );
+      assert.equal(listRes.status, 200);
+      const list = (await listRes.json()) as { jobs: { id: string }[]; generations: unknown[] };
+      assert.equal(list.jobs.length, 1);
+
+      const jobRefundRes = await worker.fetch(
+        new Request(`https://api.example.com/admin/beatapi/reviews/jobs/${GEN_ID}/refund`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer adm_key_xyz', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ charged_credits: 1000, actual_usd: 0.005 }),
+        }),
+        env,
+      );
+      assert.equal(jobRefundRes.status, 200);
+      const jobRefund = (await jobRefundRes.json()) as { refunded_credits: number };
+      assert.equal(jobRefund.refunded_credits, 4000);
+
+      const genRefundRes = await worker.fetch(
+        new Request(`https://api.example.com/admin/beatapi/reviews/generations/${FILE_ID}/refund`, {
+          method: 'POST',
+          headers: { Authorization: 'Bearer adm_key_xyz', 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        env,
+      );
+      assert.equal(genRefundRes.status, 200);
+    },
+  );
+});
+
+test('public /v1/catalog endpoints never leak wholesale USD costs', async () => {
+  const env = makeEnv({ BEATAPI_BASE_URL: 'https://api.beatapi.io/v1' });
+  await withMockFetch(
+    (url) => {
+      if (url.includes('/media/models?media_type=image')) {
+        return json({ data: { data: [{ id: 'flux-3.1', input_schema: { type: 'object', properties: { prompt: { type: 'string' } } } }] } });
+      }
+      if (url.includes('/media/models?media_type=audio')) return json({ data: { data: [] } });
+      if (url.includes('/text/models')) {
+        return json({ data: { data: [{ id: 'gpt-paid', input_usd_per_million: 2, output_usd_per_million: 8 }] } });
+      }
+      if (url.includes('/workflows')) return json({ data: { data: [] } });
+      if (url.includes('/pricing')) {
+        return json({ data: { groups: [{ category: 'image', model: 'Flux 3.1', specs: [{ id: 'flux-3.1', spec: '1 image', beatapiUsd: 0.05 }] }] } });
+      }
+      return json({ error: 'unexpected', url }, 500);
+    },
+    async () => {
+      const allRes = await worker.fetch(new Request('https://api.example.com/v1/catalog/all'), env);
+      const allText = await allRes.text();
+      assert.ok(!allText.includes('pricing_usd'));
+      assert.ok(!allText.includes('input_usd_per_million'));
+      assert.ok(!allText.includes('output_usd_per_million'));
+      assert.ok(!allText.includes('beatapiUsd'));
+
+      const imgRes = await worker.fetch(new Request('https://api.example.com/v1/catalog/image/flux-3.1'), env);
+      assert.equal(imgRes.status, 200);
+      const imgBody = (await imgRes.json()) as { data: { pricing_specs: { usd?: unknown; cost_credits: number }[] } };
+      assert.equal(imgBody.data.pricing_specs[0]?.usd, undefined);
+      assert.ok(imgBody.data.pricing_specs[0]?.cost_credits > 0);
+    },
+  );
+});
+

@@ -529,15 +529,23 @@ function extractRefImageCount(payload: Record<string, unknown>): number {
 export function validateOutputCount(
   payload: Record<string, unknown>,
 ): { ok: true; count: number } | SchemaValidationError {
+  const present: { key: string; value: number }[] = [];
   for (const k of ['n', 'num_images', 'count']) {
     if (payload[k] === undefined || payload[k] === null) continue;
     const raw = payload[k];
     if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > 16) {
       return { ok: false, error: 'input', message: `${k} must be an integer between 1 and 16.` };
     }
-    return { ok: true, count: raw };
+    present.push({ key: k, value: raw });
   }
-  return { ok: true, count: 1 };
+  if (present.length > 1) {
+    return {
+      ok: false,
+      error: 'input',
+      message: `Specify only one output count field (${present.map((p) => p.key).join(', ')}).`,
+    };
+  }
+  return { ok: true, count: present.length === 1 ? present[0].value : 1 };
 }
 
 function getRefSurchargePerUnit(spec: PricingSpec): number {
@@ -578,8 +586,8 @@ export function estimateMediaUsd(
   const specs = findPricingSpecsForModel(modelId, priceKey, category, groups, allModelIds);
   if (specs.length === 0) return null;
 
-  // Reject invalid output count rather than silently defaulting to 1
-  const outCountCheck = category === 'image' ? validateOutputCount(payload) : { ok: true as const, count: 1 };
+  // Reject invalid or conflicting output count fields rather than silently defaulting to 1
+  const outCountCheck = validateOutputCount(payload);
   if (!outCountCheck.ok) return null;
   const outputCount = outCountCheck.count;
 

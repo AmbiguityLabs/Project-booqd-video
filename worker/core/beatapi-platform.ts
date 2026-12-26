@@ -153,6 +153,36 @@ export async function completeBeatApiTask(
   const status = String(taskData?.status || '').toLowerCase();
 
   if (TERMINAL_FAIL_STATUSES.has(status)) {
+    const settledUsd =
+      typeof usage.credits_settled === 'number' && usage.credits_settled > 0
+        ? usage.credits_settled
+        : typeof usage.credits_charged === 'number' && usage.credits_charged > 0
+          ? usage.credits_charged
+          : 0;
+    if (settledUsd > 0 && isMultiModelRpcEnabled(env)) {
+      const chargedCredits = computeCreditCost(settledUsd, env);
+      if (chargedCredits !== null && chargedCredits > 0) {
+        console.log('Video task failed with partial/moderation charge', j.id, status, settledUsd, chargedCredits);
+        try {
+          const partialRefund = await rpc<number>(
+            env,
+            'fail_job_partial',
+            { p_job: j.id, p_charged_credits: chargedCredits, p_actual_usd: settledUsd },
+            budget,
+          );
+          return {
+            action: 'failed',
+            usage,
+            actual_usd: settledUsd,
+            refunded_credits: typeof partialRefund === 'number' && partialRefund > 0 ? partialRefund : 0,
+          };
+        } catch (err) {
+          console.log('fail_job_partial unavailable; flagging for manual review', j.id, err instanceof Error ? err.message : String(err));
+          await patchJobs(env, `id=eq.${j.id}`, { review_reason: 'partial_failure_charge' }, budget).catch(() => {});
+          return { action: 'review', usage, actual_usd: settledUsd, reason: 'partial_failure_charge' };
+        }
+      }
+    }
     console.log('Generation task failed', j.id, status, JSON.stringify(usage));
     await rpc(env, 'fail_job', { p_job: j.id }, budget);
     return { action: 'failed', usage };
@@ -578,14 +608,69 @@ export async function fetchLiveVideoMetadata(env: Env): Promise<Map<string, Live
 }
 
 /**
+ * Converts internal wholesale video pricing specs to public retail credits/BDT
+ * without exposing BeatAPI wholesale USD or margin.
+ */
+export function toRetailLivePricing(
+  specs: { id: string; spec: string; beatapiUsd: number; official: number | null }[],
+  env: Env,
+): { id: string; spec: string; cost_credits: number | null; estimated_bdt: number | null }[] {
+  return specs.map((s) => {
+    const credits = computeCreditCost(s.beatapiUsd, env);
+    return {
+      id: s.id,
+      spec: s.spec,
+      cost_credits: credits,
+      estimated_bdt: credits !== null ? Math.round((credits / 1000) * 100) / 100 : null,
+    };
+  });
+}
+
+function stripWholesaleTextRates(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object') return payload;
+  const clone = { ...(payload as Record<string, unknown>) };
+  const nested = clone.data;
+  const stripItem = (item: unknown): unknown => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const o = { ...(item as Record<string, unknown>) };
+    delete o.input_usd_per_million;
+    delete o.output_usd_per_million;
+    delete o.beatapiUsd;
+    delete o.official;
+    delete o.pricing_usd;
+    return o;
+  };
+  if (Array.isArray(nested)) {
+    clone.data = nested.map(stripItem);
+  } else if (nested && typeof nested === 'object') {
+    const nd = { ...(nested as Record<string, unknown>) };
+    if (Array.isArray(nd.data)) nd.data = nd.data.map(stripItem);
+    clone.data = nd;
+  }
+  return clone;
+}
+
+/**
  * Public read-only live catalog endpoint (`GET /catalog`) exposing BeatAPI's live
- * media models (video/image/audio), workflows, text models (incl. free), effects, and pricing.
+ * media models (video/image/audio), workflows, text models (incl. free), and effects.
+ * Raw wholesale pricing (`?pricing=true`) and wholesale USD token rates require DEPLOY_ADMIN_KEY.
  */
 export async function handlePublicCatalog(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url);
   const base = getBeatApiBaseUrl(env);
   const mediaType = url.searchParams.get('media_type');
   const includePricing = url.searchParams.get('pricing') === 'true';
+
+  if (includePricing) {
+    const adminAuth = await verifyAdminKey(req, env);
+    if (!adminAuth.ok) {
+      return jsonResponse(
+        env,
+        { error: 'pricing_restricted', message: 'Raw wholesale pricing requires admin authorization.' },
+        403,
+      );
+    }
+  }
 
   if (mediaType) {
     if (!VALID_MEDIA_TYPES.has(mediaType)) {
@@ -611,23 +696,117 @@ export async function handlePublicCatalog(req: Request, env: Env): Promise<Respo
     image,
     audio,
     workflows,
-    text,
+    text: includePricing ? text : stripWholesaleTextRates(text),
     effects,
     ...(includePricing ? { pricing } : {}),
   });
 }
 
 /**
- * Admin-only BeatAPI ops & account routes (`/admin/beatapi/*`), strictly protected by DEPLOY_ADMIN_KEY.
+ * Admin-only BeatAPI ops & stuck-job review/refund routes (`/admin/beatapi/*`),
+ * strictly protected by DEPLOY_ADMIN_KEY.
  */
 export async function handleBeatApiAdmin(req: Request, env: Env, subPath: string): Promise<Response> {
   const auth = await verifyAdminKey(req, env);
   if (!auth.ok) return jsonResponse(env, { error: auth.error }, auth.status);
+
+  const url = new URL(req.url);
+
+  // Local DB review queue & manual refund endpoints (do not require BEATAPI_KEY)
+  if (req.method === 'GET' && subPath === 'reviews') {
+    const table = (url.searchParams.get('table') || 'all').toLowerCase();
+    if (!['all', 'jobs', 'generations'].includes(table)) {
+      return jsonResponse(env, { error: 'input', message: 'table must be all, jobs, or generations' }, 400);
+    }
+    const rawLimit = Number(url.searchParams.get('limit') || '50');
+    const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 100 ? rawLimit : 50;
+
+    const [jobs, generations] = await Promise.all([
+      table === 'generations'
+        ? Promise.resolve([])
+        : db<Record<string, unknown>[]>(
+            env,
+            `jobs?review_reason=not.is.null&order=created_at.desc&limit=${limit}` +
+              `&select=id,user_id,model,provider,status,cost,review_reason,provider_task_id,created_at,status_at`,
+          ).catch(() => []),
+      table === 'jobs'
+        ? Promise.resolve([])
+        : db<Record<string, unknown>[]>(
+            env,
+            `generations?review_reason=not.is.null&order=created_at.desc&limit=${limit}` +
+              `&select=id,user_id,category,model,provider,status,cost,refunded_credits,review_reason,provider_task_id,created_at,status_at`,
+          ).catch(() => []),
+    ]);
+    return jsonResponse(env, { jobs: jobs || [], generations: generations || [] });
+  }
+
+  const reviewRefundMatch = subPath.match(/^reviews\/(jobs|generations)\/([0-9a-f-]{36})\/refund$/i);
+  if (req.method === 'POST' && reviewRefundMatch) {
+    const kind = reviewRefundMatch[1].toLowerCase();
+    const recordId = reviewRefundMatch[2];
+    if (!STRICT_UUID_RE.test(recordId)) {
+      return jsonResponse(env, { error: 'input', message: 'Invalid UUID' }, 400);
+    }
+    const body = (await req.json().catch(() => ({}))) as {
+      charged_credits?: unknown;
+      actual_usd?: unknown;
+    } | null;
+    const chargedRaw = body?.charged_credits;
+    const actualUsdRaw = body?.actual_usd;
+    let chargedCredits = 0;
+    if (chargedRaw !== undefined && chargedRaw !== null) {
+      if (typeof chargedRaw !== 'number' || !Number.isSafeInteger(chargedRaw) || chargedRaw < 0) {
+        return jsonResponse(env, { error: 'input', message: 'charged_credits must be a non-negative integer' }, 400);
+      }
+      chargedCredits = chargedRaw;
+    }
+    let actualUsd: number | null = null;
+    if (actualUsdRaw !== undefined && actualUsdRaw !== null) {
+      if (typeof actualUsdRaw !== 'number' || !Number.isFinite(actualUsdRaw) || actualUsdRaw < 0) {
+        return jsonResponse(env, { error: 'input', message: 'actual_usd must be a non-negative number' }, 400);
+      }
+      actualUsd = actualUsdRaw;
+    }
+
+    if (kind === 'jobs') {
+      if (chargedCredits > 0 || actualUsd !== null) {
+        const refunded = await rpc<number>(env, 'fail_job_partial', {
+          p_job: recordId,
+          p_charged_credits: chargedCredits,
+          p_actual_usd: actualUsd,
+        });
+        return jsonResponse(env, { ok: true, kind: 'job', id: recordId, refunded_credits: refunded ?? 0 });
+      }
+      const ok = await rpc<boolean>(env, 'fail_job', { p_job: recordId });
+      if (!ok) {
+        return jsonResponse(env, { error: 'not_refundable', message: 'Job is not in a refundable state (queued/sending/running).' }, 409);
+      }
+      return jsonResponse(env, { ok: true, kind: 'job', id: recordId, refunded: true });
+    }
+
+    if (chargedCredits > 0 || actualUsd !== null) {
+      const refunded = await rpc<number>(env, 'fail_generation_partial', {
+        p_gen: recordId,
+        p_charged_credits: chargedCredits,
+        p_actual_usd: actualUsd,
+      });
+      return jsonResponse(env, { ok: true, kind: 'generation', id: recordId, refunded_credits: refunded ?? 0 });
+    }
+    const ok = await rpc<boolean>(env, 'fail_generation', { p_gen: recordId });
+    if (!ok) {
+      return jsonResponse(
+        env,
+        { error: 'not_refundable', message: 'Generation is not in a refundable state (queued/sending/running).' },
+        409,
+      );
+    }
+    return jsonResponse(env, { ok: true, kind: 'generation', id: recordId, refunded: true });
+  }
+
   if (!env.BEATAPI_KEY) return jsonResponse(env, { error: 'provider_config', message: 'This service is temporarily unavailable. Please try again shortly.' }, 500);
 
   const base = getBeatApiBaseUrl(env);
   const headers = { Authorization: `Bearer ${env.BEATAPI_KEY}`, 'Content-Type': 'application/json' };
-  const url = new URL(req.url);
 
   if (req.method === 'GET' && subPath === 'usage') {
     const period = url.searchParams.get('period') || 'all';
